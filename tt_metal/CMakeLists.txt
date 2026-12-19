@@ -206,6 +206,8 @@ add_subdirectory(distributed)
 add_subdirectory(fabric)
 add_subdirectory(impl/experimental/udm)
 add_subdirectory(impl/experimental/noc_estimator)
+# the replayer of saved command lists, without the host runtime
+add_subdirectory(replay)
 if(TT_METAL_BUILD_TESTS)
     add_subdirectory(test)
 endif()
