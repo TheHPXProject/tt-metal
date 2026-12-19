@@ -813,9 +813,18 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
     EXPECT_EQ(read_tensor(output), data_a);
     write_tensor(output, zeros);
 
-    // Once more, with the input patched to B by the replayer.
+    // Once more, with the input patched to B by the replayer, which takes the queue over from the file of the handover,
+    // as on the card.
     {
-        auto handover = replay::hand_over(*mesh_device_, 0);
+        std::ostringstream handover_out;
+        replay::save_handover(replay::hand_over(*mesh_device_, 0), handover_out);
+        const std::string file = handover_out.str();
+        auto handover = replay::load_handover(
+            ttsl::Span<const std::byte>(reinterpret_cast<const std::byte*>(file.data()), file.size()));
+        // The same handover gives the same file.
+        std::ostringstream again;
+        replay::save_handover(handover, again);
+        EXPECT_EQ(again.str(), file);
         replay::CommandList replayed(image_bytes, handover.device);
         replay::CommandQueue replay_cq(memory, handover.cq, handover.cq_state);
         // Rejected, changing nothing: a word more than the list holds for the input, and an unknown name.

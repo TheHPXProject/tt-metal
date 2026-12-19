@@ -28,7 +28,15 @@ target_sources(
         # the replayer's own: its command queue over DeviceMemory, and saved command lists
         command_queue.cpp
         command_list.cpp
+        handover.cpp
 )
+
+# The handover as a file (save_handover(), load_handover())
+GENERATE_FBS_HEADER(
+    replay_handover.fbs
+    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}
+)
+target_sources(tt_metal_replay PRIVATE ${FBS_GENERATED_HEADER_FILE})
 
 target_include_directories(
     tt_metal_replay
@@ -38,6 +46,7 @@ target_include_directories(
         # the include paths the shared sources were written for, and the generated schema of saved command lists
         ${PROJECT_SOURCE_DIR}
         ${PROJECT_BINARY_DIR}/tt_metal/api
+        ${CMAKE_CURRENT_BINARY_DIR}
         ${PROJECT_SOURCE_DIR}/tt_metal
         ${PROJECT_SOURCE_DIR}/tt_metal/api
         ${PROJECT_SOURCE_DIR}/tt_metal/impl

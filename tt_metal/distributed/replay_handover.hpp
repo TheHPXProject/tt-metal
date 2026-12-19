@@ -6,8 +6,7 @@
 
 #include <cstdint>
 
-#include "tt_metal/replay/command_queue.hpp"
-#include "tt_metal/replay/device_settings.hpp"
+#include "tt_metal/replay/handover.hpp"
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
@@ -15,14 +14,6 @@ class MeshDevice;
 
 // Handing a command queue of an opened device to tt_metal_replay, a writer outside this runtime, and taking it back.
 namespace tt::tt_metal::replay {
-
-// What a replayer needs to know of the device and the queue, and where this runtime left them.
-struct Handover {
-    DeviceSettings device;
-    CommandQueueSettings cq;
-    CommandQueueState cq_state;
-    WorkerState workers;
-};
 
 // Hands command queue cq_id of mesh_device, a single device with its command queues in DRAM
 // (TT_METAL_DRAM_BACKED_CQ), to a replayer. Finishes the queue first. The runtime must not use the queue until

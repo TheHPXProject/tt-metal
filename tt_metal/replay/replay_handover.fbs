@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: © 2026 TheHPXProject
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// A command queue of an opened device, handed to tt_metal_replay: what replay::hand_over() returns, as a file, so that
+// a replayer on another host (such as the X280 cores of a Blackhole card) can take over the queue that tt-metal's host
+// runtime set up. Next to the file of CommandList::save(). The tables follow the structs of tt_metal/replay.
+
+namespace tt.tt_metal.replay.flatbuffer;
+
+table DramBank {
+    noc_x:uint;
+    noc_y:uint;
+    noc_xy:uint;
+    offset:long;
+}
+
+// trace_dispatch::ReplaySettings; the arrays have one entry per sub-device index.
+table ReplaySettings {
+    pcie_alignment:uint;
+    l1_alignment:uint;
+    dispatch_s_enabled:bool;
+    distributed_dispatcher:bool;
+    replay_go_signal:[uint];
+    dispatch_stream_index:[uint];
+    num_worker_cores:[uint];
+    has_noc_mcast_txns:[bool];
+}
+
+table DeviceSettings {
+    arch:uint;
+    dram_banks:[DramBank];
+    dram_alignment:uint;
+    max_prefetch_command_size:uint;
+    replay:ReplaySettings;
+}
+
+table FetchQueueLayout {
+    base:uint;
+    limit:uint;
+    entry_size:uint;
+    max_command_size:uint;
+    cached:bool;
+}
+
+table FetchQueueState {
+    write_ptr:uint;
+    fence:uint;
+    phase:uint;
+}
+
+table CommandQueueSettings {
+    cq_id:ubyte;
+    dram_noc_x:uint;
+    dram_noc_y:uint;
+    cq_size:uint;
+    cq_start:uint;
+    dram_base:uint;
+    issue_alignment:uint;
+    issue_q_wr_addr:uint;
+    prefetcher_noc_x:uint;
+    prefetcher_noc_y:uint;
+    fetch_queue:FetchQueueLayout;
+    prefetch_q_rd_addr:uint;
+}
+
+table CommandQueueState {
+    issue_fifo_wr_ptr:uint;
+    issue_fifo_wr_toggle:bool;
+    fetch_queue:FetchQueueState;
+}
+
+// One entry per sub-device index.
+table WorkerState {
+    expected_num_workers_completed:[uint];
+    launch_message_mcast_wptr:[uint];
+    launch_message_unicast_wptr:[uint];
+}
+
+table Handover {
+    format_version:uint;
+    device:DeviceSettings;
+    cq:CommandQueueSettings;
+    cq_state:CommandQueueState;
+    workers:WorkerState;
+}
+
+root_type Handover;
+file_identifier "TTRH";
