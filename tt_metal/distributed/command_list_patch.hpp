@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,8 +24,21 @@ class CommandSink;
 // rewrites every window that holds a changed word, with the window's other words as they are.
 namespace tt::tt_metal::command_list_patch {
 
+// The current contents of the windows of one command stream that hold parameters, by byte offset in the stream.
+using StreamWindows = std::unordered_map<uint32_t, std::vector<uint32_t>>;
+
 // Windows being patched, by (command stream, byte offset of the window in the stream), each window_size bytes.
 using StagedWindows = std::map<std::pair<size_t, uint32_t>, std::vector<uint32_t>>;
+
+// Copies the windows that hold num_words words at byte offset stream_offset out of stream into windows, by byte offset
+// in the stream, unless they are there already. Words past the end of the stream are zero, the padding of the
+// stream's last page.
+void capture_target_windows(
+    StreamWindows& windows,
+    uint32_t window_size,
+    ttsl::Span<const uint32_t> stream,
+    uint32_t stream_offset,
+    uint32_t num_words);
 
 // Puts words at byte offset stream_offset of command stream stream into staged, starting each window that isn't staged
 // yet from current_window(stream, window_offset), its present contents.

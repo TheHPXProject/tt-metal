@@ -90,18 +90,10 @@ void update_worker_state_post_trace_execution(
     DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
     DispatchArray<WorkerConfigBufferMgr>& config_buffer_mgr,
     DispatchArray<uint32_t>& expected_num_workers_completed) {
+    update_worker_state_after_replay(
+        trace_worker_descriptors, worker_launch_message_buffer_state, expected_num_workers_completed);
     for (const auto& [id, desc] : trace_worker_descriptors) {
         auto index = *id;
-        // Update the expected worker cores counter due to trace programs completion
-        expected_num_workers_completed[index] = desc.num_completion_worker_cores;
-        // After trace runs, the rdptr on each worker will be incremented by the number of programs in the trace
-        // Update the wptr on host to match state. If the trace doesn't execute on a
-        // class of worker (unicast or multicast), it doesn't reset or modify the
-        // state for those workers.
-        if (desc.num_traced_programs_needing_go_signal_multicast) {
-            worker_launch_message_buffer_state[index].set_mcast_wptr(
-                desc.num_traced_programs_needing_go_signal_multicast);
-        }
         // The config buffer manager is unaware of what memory is used inside the trace, so mark all memory as used so
         // that it will force a stall and avoid stomping on in-use state.
         // TODO(jbauman): Reuse old state from the trace.

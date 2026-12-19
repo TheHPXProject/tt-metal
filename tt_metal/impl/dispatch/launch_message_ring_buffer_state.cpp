@@ -4,33 +4,12 @@
 
 #include "launch_message_ring_buffer_state.hpp"
 
-#include <cstdint>
-
 #include "llrt/hal.hpp"
 
 namespace tt::tt_metal {
 
-void LaunchMessageRingBufferState::inc_mcast_wptr(uint32_t inc_val) {
-    multicast_cores_launch_message_wptr_ =
-        (multicast_cores_launch_message_wptr_ + inc_val) & (dev_msgs::launch_msg_buffer_num_entries - 1);
-}
-
-void LaunchMessageRingBufferState::inc_unicast_wptr(uint32_t inc_val) {
-    unicast_cores_launch_message_wptr_ =
-        (unicast_cores_launch_message_wptr_ + inc_val) & (dev_msgs::launch_msg_buffer_num_entries - 1);
-}
-
-void LaunchMessageRingBufferState::set_mcast_wptr(uint32_t val) {
-    multicast_cores_launch_message_wptr_ = val & (dev_msgs::launch_msg_buffer_num_entries - 1);
-}
-
-void LaunchMessageRingBufferState::set_unicast_wptr(uint32_t val) {
-    unicast_cores_launch_message_wptr_ = val & (dev_msgs::launch_msg_buffer_num_entries - 1);
-}
-
-void LaunchMessageRingBufferState::reset() {
-    multicast_cores_launch_message_wptr_ = 0;
-    unicast_cores_launch_message_wptr_ = 0;
-}
+// The state is kept inline in the header, without the HAL; the ring's size there has to be the firmware's.
+static_assert(LaunchMessageRingBufferState::num_entries == dev_msgs::launch_msg_buffer_num_entries);
+static_assert((LaunchMessageRingBufferState::num_entries & (LaunchMessageRingBufferState::num_entries - 1)) == 0);
 
 }  // namespace tt::tt_metal

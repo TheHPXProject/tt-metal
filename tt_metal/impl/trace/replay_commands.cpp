@@ -89,4 +89,23 @@ void write_replay_commands(
     command_sequence.add_prefetch_exec_buf(buffer_address, page_size_log2, buffer_num_pages);
 }
 
+void update_worker_state_after_replay(
+    const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors,
+    DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
+    DispatchArray<uint32_t>& expected_num_workers_completed) {
+    for (const auto& [id, desc] : trace_worker_descriptors) {
+        auto index = *id;
+        // Update the expected worker cores counter due to trace programs completion
+        expected_num_workers_completed[index] = desc.num_completion_worker_cores;
+        // After trace runs, the rdptr on each worker will be incremented by the number of programs in the trace
+        // Update the wptr on host to match state. If the trace doesn't execute on a
+        // class of worker (unicast or multicast), it doesn't reset or modify the
+        // state for those workers.
+        if (desc.num_traced_programs_needing_go_signal_multicast) {
+            worker_launch_message_buffer_state[index].set_mcast_wptr(
+                desc.num_traced_programs_needing_go_signal_multicast);
+        }
+    }
+}
+
 }  // namespace tt::tt_metal::trace_dispatch

@@ -175,7 +175,7 @@ struct CommandListParameterRegistry {
     // windows[range_index][offset] holds the current contents of one window of that range's command stream.
     // range_index indexes device_ranges, like PatchTarget::range_index. offset is the byte offset of the window's
     // start in the stream, a multiple of window_size. Each value is window_size / sizeof(uint32_t) words.
-    std::vector<std::unordered_map<uint32_t, std::vector<uint32_t>>> windows;
+    std::vector<command_list_patch::StreamWindows> windows;
     uint32_t window_size = 0;
     // Footprint of every recorded (program, TensorParameter) binding. Only DRAM footprints are checked.
     std::vector<BoundTensorFootprint> tensor_regions;
@@ -294,22 +294,14 @@ size_t record_patch_targets(
 // the zero padding written by allocate_and_commit.
 void capture_patch_windows(
     detail::CommandListParameterRegistry& registry, const std::vector<detail::CommandListData>& serialized_ranges) {
-    const uint32_t window_words = registry.window_size / sizeof(uint32_t);
     registry.windows.resize(serialized_ranges.size());
     auto capture = [&](const detail::PatchTarget& target) {
-        const auto& stream = serialized_ranges[target.range_index].data;
-        const uint32_t end = target.stream_offset + target.num_words * sizeof(uint32_t);
-        for (uint32_t offset = target.stream_offset - target.stream_offset % registry.window_size; offset < end;
-             offset += registry.window_size) {
-            auto [it, inserted] = registry.windows[target.range_index].try_emplace(offset);
-            if (!inserted) {
-                continue;
-            }
-            it->second.assign(window_words, 0);
-            const size_t first_word = offset / sizeof(uint32_t);
-            const size_t num_words = std::min<size_t>(window_words, stream.size() - first_word);
-            std::copy_n(stream.begin() + first_word, num_words, it->second.begin());
-        }
+        command_list_patch::capture_target_windows(
+            registry.windows[target.range_index],
+            registry.window_size,
+            serialized_ranges[target.range_index].data,
+            target.stream_offset,
+            target.num_words);
     };
     for (const auto& [_, targets] : registry.runtime_targets) {
         std::ranges::for_each(targets, capture);

@@ -4,12 +4,36 @@
 
 #include "command_list_patch.hpp"
 
+#include <algorithm>
+
 #include "tt_metal/impl/dispatch/command_sink.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/dispatch/device_command_calculator.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 
 namespace tt::tt_metal::command_list_patch {
+
+void capture_target_windows(
+    StreamWindows& windows,
+    uint32_t window_size,
+    ttsl::Span<const uint32_t> stream,
+    uint32_t stream_offset,
+    uint32_t num_words) {
+    const uint32_t window_words = window_size / sizeof(uint32_t);
+    const uint32_t end = stream_offset + num_words * sizeof(uint32_t);
+    for (uint32_t offset = stream_offset - stream_offset % window_size; offset < end; offset += window_size) {
+        auto [it, inserted] = windows.try_emplace(offset);
+        if (!inserted) {
+            continue;
+        }
+        it->second.assign(window_words, 0);
+        const size_t first_word = offset / sizeof(uint32_t);
+        if (first_word < stream.size()) {
+            const size_t count = std::min<size_t>(window_words, stream.size() - first_word);
+            std::copy_n(stream.begin() + first_word, count, it->second.begin());
+        }
+    }
+}
 
 void stage_patch_words(
     StagedWindows& staged,

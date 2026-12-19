@@ -59,4 +59,12 @@ void write_replay_commands(
     const DispatchArray<uint32_t>& expected_num_workers_completed,
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state);
 
+// Moves the command queue's worker state past a replay: the worker counters and the launch-message write pointers,
+// what update_worker_state_post_trace_execution() does to them. Its config buffer managers are left to the runtime,
+// which only its own dispatch of programs uses.
+void update_worker_state_after_replay(
+    const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors,
+    DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
+    DispatchArray<uint32_t>& expected_num_workers_completed);
+
 }  // namespace tt::tt_metal::trace_dispatch
