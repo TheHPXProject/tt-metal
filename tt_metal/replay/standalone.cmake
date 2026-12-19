@@ -46,9 +46,20 @@ list(PREPEND CMAKE_MODULE_PATH "${TT_METAL_ROOT}/cmake")
 include(CPM)
 include(flatbuffers) # GENERATE_FBS_HEADER()
 
-CPMAddPackage(NAME fmt GITHUB_REPOSITORY fmtlib/fmt GIT_TAG 11.1.4 OPTIONS "CMAKE_MESSAGE_LOG_LEVEL NOTICE")
+# The dependencies with EXCLUDE_FROM_ALL: only what the library needs is built, and none of them is installed with it
+# (install.cmake installs fmt's headers, the only ones its users need).
+
+CPMAddPackage(
+    NAME fmt
+    EXCLUDE_FROM_ALL YES
+    GITHUB_REPOSITORY fmtlib/fmt
+    GIT_TAG 11.1.4
+    OPTIONS
+        "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
+)
 CPMAddPackage(
     NAME nlohmann_json
+    EXCLUDE_FROM_ALL YES
     GITHUB_REPOSITORY nlohmann/json
     GIT_TAG v3.11.3
     OPTIONS
@@ -57,6 +68,7 @@ CPMAddPackage(
 )
 CPMAddPackage(
     NAME spdlog
+    EXCLUDE_FROM_ALL YES
     GITHUB_REPOSITORY gabime/spdlog
     VERSION 1.15.2
     OPTIONS
@@ -66,6 +78,7 @@ CPMAddPackage(
 )
 CPMAddPackage(
     NAME tt-logger
+    EXCLUDE_FROM_ALL YES
     GITHUB_REPOSITORY tenstorrent/tt-logger
     VERSION 1.1.8
     OPTIONS
@@ -83,6 +96,7 @@ else()
 endif()
 CPMAddPackage(
     NAME flatbuffers
+    EXCLUDE_FROM_ALL YES
     GITHUB_REPOSITORY google/flatbuffers
     GIT_TAG v24.3.25
     OPTIONS

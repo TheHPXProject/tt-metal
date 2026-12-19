@@ -18,6 +18,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_minimum_required(VERSION 3.25...4.2)
     project(
         tt_metal_replay
+        VERSION 0.85.0 # the tag of tt-metal the fork is on, v0.85.0-rc1
         DESCRIPTION "Replays command lists saved by tt-metal without its host runtime"
         LANGUAGES
             CXX
@@ -113,6 +114,8 @@ target_link_options(tt_metal_replay PRIVATE "LINKER:--no-undefined")
 
 # On its own, replay_check compares this build with a run on a device (check/replay_check.cpp)
 if(TT_METAL_REPLAY_STANDALONE)
+    include(install.cmake)
+
     add_executable(replay_check check/replay_check.cpp)
     target_link_libraries(replay_check PRIVATE tt_metal_replay)
     # the library's headers include tt-metal's, as its sources do
