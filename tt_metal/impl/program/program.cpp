@@ -3112,8 +3112,11 @@ void detail::ProgramImpl::set_cb_data_fmt_and_tile(
 }
 
 void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
-    // Devices without dispatch firmware take no dispatch commands
-    if (!tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().runs_dispatch_firmware()) {
+    // Devices without dispatch firmware take no dispatch commands. A mock device gets them all the same: they are
+    // computed on the host only, and a command list built on a mock device (CommandList::save()) has to be the one
+    // built on a real device.
+    const auto& cluster = tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster();
+    if (!cluster.runs_dispatch_firmware() && cluster.get_target_device_type() != tt::TargetDevice::Mock) {
         return;
     }
 
