@@ -4,6 +4,7 @@
 
 #include "system_memory_cq_interface.hpp"
 
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 #include "command_queue_common.hpp"
 #include "dispatch_settings.hpp"
@@ -52,6 +53,29 @@ SystemMemoryCQInterface::SystemMemoryCQInterface(
     TT_ASSERT(issue_size_B > 0 and completion_size_B > 0, "CQ {} needs issue and completion queue space", cq_id);
     this->issue_fifo_wr_ptr = this->offset >> 4;  // In 16B words
     this->completion_fifo_rd_ptr = this->issue_fifo_limit;
+}
+
+uint32_t SystemMemoryCQInterface::issue_queue_reserve(uint32_t cmd_size_B, uint32_t alignment) {
+    if ((this->issue_fifo_wr_ptr << 4) + align(cmd_size_B, alignment) > (this->issue_fifo_limit << 4)) {
+        this->wrap_issue_queue_wr_ptr();
+    }
+    return this->issue_fifo_wr_ptr << 4;
+}
+
+uint32_t SystemMemoryCQInterface::issue_queue_push_back(uint32_t push_size_B, uint32_t alignment) {
+    const uint32_t push_size_16B = align(push_size_B, alignment) >> 4;
+    const uint32_t start_addr = this->issue_fifo_wr_ptr << 4;
+    if (this->issue_fifo_wr_ptr + push_size_16B >= this->issue_fifo_limit) {
+        this->wrap_issue_queue_wr_ptr();
+    } else {
+        this->issue_fifo_wr_ptr += push_size_16B;
+    }
+    return start_addr;
+}
+
+void SystemMemoryCQInterface::wrap_issue_queue_wr_ptr() {
+    this->issue_fifo_wr_ptr = this->issue_queue_base_16B();
+    this->issue_fifo_wr_toggle = not this->issue_fifo_wr_toggle;
 }
 
 }  // namespace tt::tt_metal

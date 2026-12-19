@@ -83,9 +83,6 @@ public:
     void reset_events(uint32_t event_id);
 
 private:
-    // Start of the issue queue, where the write pointer wraps to, in 16 B words.
-    uint32_t issue_queue_base_16B() const { return (cq_interface_.cq_start + cq_interface_.offset) >> 4; }
-
     void send_completion_queue_read_ptr() const;
 
     CqBacking& backing_;

@@ -24,6 +24,23 @@ struct SystemMemoryCQInterface {
     // aligned and remaining space is dedicated for completion queue Smaller issue queues can lead to more stalls for
     // applications that send more work to device than readback data.
     static constexpr float default_issue_queue_split = 0.75;
+
+    // The write side of the issue queue, as HostCq uses it, from these values only, so that a replayer of command lists
+    // without tt-metal's host runtime moves the write pointer as HostCq does. Addresses are in bytes; sizes are rounded
+    // up to alignment, the backing's issue alignment.
+
+    // Start of the issue queue, where the write pointer wraps to, in 16 B words.
+    uint32_t issue_queue_base_16B() const { return (cq_start + offset) >> 4; }
+
+    // Byte address where cmd_size_B bytes of commands go: at the write pointer, or at the start of the issue queue if
+    // they don't fit before its limit, after wrapping the write pointer. The write pointer isn't moved past them.
+    uint32_t issue_queue_reserve(uint32_t cmd_size_B, uint32_t alignment);
+
+    // Moves the write pointer past push_size_B bytes, wrapping it at the limit. Returns the byte address they start at.
+    uint32_t issue_queue_push_back(uint32_t push_size_B, uint32_t alignment);
+
+    // Puts the write pointer back to the start of the issue queue, and flips its toggle.
+    void wrap_issue_queue_wr_ptr();
     const uint32_t cq_start = 0;
     const uint32_t command_completion_region_size = 0;
     const uint32_t command_issue_region_size = 0;

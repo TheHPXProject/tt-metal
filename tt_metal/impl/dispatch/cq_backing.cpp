@@ -23,6 +23,7 @@
 #include "allocator/allocator.hpp"
 #include "command_queue_common.hpp"
 #include "dispatch_settings.hpp"
+#include "fetch_queue.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/kernels/cq_prefetch.hpp"
@@ -208,7 +209,7 @@ public:
 
         DispatchCores& cores = dispatch_cores_[cq_id];
         auto wait_for_fetch_q_space = [&]() {
-            if (cores.prefetch_q_dev_ptr != cores.prefetch_q_dev_fence) {
+            if (!cores.fetch_queue.full()) {
                 return;
             }
             TTZoneScopedDN(DISPATCH, "wait_for_fetch_q_space");
@@ -217,8 +218,8 @@ public:
                 [&]() {
                     uint32_t fence;
                     env_.get_cluster().read_core(&fence, sizeof(uint32_t), cores.prefetcher_core, prefetch_q_rd_ptr);
-                    cores.prefetch_q_dev_fence = fence;
-                    return cores.prefetch_q_dev_ptr == fence;
+                    cores.fetch_queue.set_read_ptr(fence);
+                    return cores.fetch_queue.full();
                 },
                 [this]() {
                     ctx_.on_dispatch_timeout_detected();
@@ -228,57 +229,22 @@ public:
 
         wait_for_fetch_q_space();
         // Wrap at the end of the fetch queue.
-        if (cores.prefetch_q_dev_ptr == prefetch_q_limit(cq_id)) {
-            cores.prefetch_q_dev_ptr = prefetch_q_base(cq_id);
-            if (mem_map.prefetch_q_cached()) {
-                cores.prefetch_q_phase ^= 1U;
-            }
+        if (cores.fetch_queue.wrap()) {
             wait_for_fetch_q_space();
         }
     }
 
     void fetch_queue_write(uint32_t command_size_B, uint8_t cq_id, bool stall_prefetcher) override {
         DispatchCores& cores = dispatch_cores_[cq_id];
-        const DispatchMemMap& dispatch_mem_map = ctx_.dispatch_mem_map();
-        const uint32_t max_command_size_B = dispatch_mem_map.max_prefetch_command_size();
-        TT_ASSERT(
-            command_size_B <= max_command_size_B,
-            "Generated prefetcher command of size {} B exceeds max command size {} B",
-            command_size_B,
-            max_command_size_B);
-
-        const uint32_t entry_bytes = dispatch_mem_map.prefetch_q_entry_size_bytes();
-        const uint32_t shift_for_msb = entry_bytes * 8 - 1;
-        const uint32_t max_encodable = 1u << shift_for_msb;
-        TT_ASSERT(
-            (command_size_B >> DispatchSettings::PREFETCH_Q_LOG_MINSIZE) < max_encodable,
-            "FetchQ command too large to represent");
-        TT_ASSERT(command_size_B > 0, "Command size must be greater than 0");
+        const uint32_t entry_val = cores.fetch_queue.entry(command_size_B, stall_prefetcher);
+        // The prefetcher must not see the entry before the commands it points to.
         tt_driver_atomics::sfence();
-        uint32_t entry_val = command_size_B >> DispatchSettings::PREFETCH_Q_LOG_MINSIZE;
-
-        // Trace replay takes over the prefetcher's cmd_data_q, so commands fetched along with a trace command would be
-        // corrupted. The stall flag, the entry's MSB, stops the prefetcher from fetching past this entry.
-        if (stall_prefetcher) {
-            entry_val |= 1u << shift_for_msb;
-        }
-
-        if (dispatch_mem_map.prefetch_q_cached()) {
-            constexpr uint32_t phase_bit = PrefetchConstants::PREFETCH_Q_PHASE_BIT;
-            TT_ASSERT(entry_bytes == 4, "Cached fetch queue entries must be 4 bytes");
-            static_assert(
-                sizeof(command_size_B) * 8 - DispatchSettings::PREFETCH_Q_LOG_MINSIZE <= phase_bit,
-                "FetchQ entry size field would overlap the phase bit");
-            entry_val |= cores.prefetch_q_phase << phase_bit;
-        }
-
-        if (entry_bytes == 2) {
-            cores.prefetch_q_window->write16(cores.prefetch_q_dev_ptr, static_cast<uint16_t>(entry_val));
+        if (cores.fetch_queue.layout().entry_size_B == 2) {
+            cores.prefetch_q_window->write16(cores.fetch_queue.write_ptr(), static_cast<uint16_t>(entry_val));
         } else {
-            TT_ASSERT(entry_bytes == 4);
-            cores.prefetch_q_window->write32(cores.prefetch_q_dev_ptr, entry_val);
+            cores.prefetch_q_window->write32(cores.fetch_queue.write_ptr(), entry_val);
         }
-        cores.prefetch_q_dev_ptr += entry_bytes;
+        cores.fetch_queue.advance();
     }
 
     uint32_t completion_queue_wait_front(
@@ -338,8 +304,13 @@ protected:
                                             completion_q_rd_ptr + sizeof(uint32_t))
                                             .second;
             cores.completion_q_rd_ptr_addr = completion_q_rd_ptr;
-            cores.prefetch_q_dev_ptr = prefetch_q_base(cq_id);
-            cores.prefetch_q_dev_fence = prefetch_q_limit(cq_id);
+            cores.fetch_queue = FetchQueueWriter(FetchQueueLayout{
+                .base = prefetch_q_base(cq_id),
+                .limit = prefetch_q_limit(cq_id),
+                .entry_size_B = ctx_.dispatch_mem_map().prefetch_q_entry_size_bytes(),
+                .max_command_size_B = ctx_.dispatch_mem_map().max_prefetch_command_size(),
+                .cached = ctx_.dispatch_mem_map().prefetch_q_cached(),
+            });
         }
     }
 
@@ -406,11 +377,8 @@ private:
         std::unique_ptr<tt::umd::IoWindow> prefetch_q_window;
         std::unique_ptr<tt::umd::IoWindow> completion_q_window;
         uint32_t completion_q_rd_ptr_addr = 0;
-        uint32_t prefetch_q_dev_ptr = 0;
-        uint32_t prefetch_q_dev_fence = 0;
-        // Phase bit of the fetch queue's current lap, for a prefetcher that polls it through its cache. The ring starts
-        // zeroed, which reads as phase 0, so the first lap writes phase 1.
-        uint32_t prefetch_q_phase = 1;
+        // Where the host is in the fetch queue
+        FetchQueueWriter fetch_queue;
     };
     std::vector<DispatchCores> dispatch_cores_;
 };

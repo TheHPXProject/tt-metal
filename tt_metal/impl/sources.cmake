@@ -145,6 +145,8 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/cq_shared_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/debug_tools.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/command_alignments.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/command_queue_offsets.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/fetch_queue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/device_command.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/host_runtime_commands.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/host_device_transfer.cpp

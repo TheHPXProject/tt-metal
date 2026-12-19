@@ -31,14 +31,7 @@ void* HostCq::issue_queue_reserve(uint32_t cmd_size_B) {
         cmd_size_B,
         cq_id_,
         this->issue_queue_size());
-    uint32_t issue_q_write_ptr = this->issue_queue_write_ptr();
-
-    if (issue_q_write_ptr + align(cmd_size_B, backing_.issue_alignment()) > this->issue_queue_limit()) {
-        this->wrap_issue_queue_wr_ptr();
-        issue_q_write_ptr = this->issue_queue_write_ptr();
-    }
-
-    return backing_.host_ptr(issue_q_write_ptr);
+    return backing_.host_ptr(cq_interface_.issue_queue_reserve(cmd_size_B, backing_.issue_alignment()));
 }
 
 void HostCq::cq_write(const void* data, uint32_t size_B, uint32_t write_ptr) {
@@ -46,23 +39,12 @@ void HostCq::cq_write(const void* data, uint32_t size_B, uint32_t write_ptr) {
 }
 
 void HostCq::issue_queue_push_back(uint32_t push_size_B) {
-    const uint32_t push_size_16B = align(push_size_B, backing_.issue_alignment()) >> 4;
-
-    const uint32_t start_addr = cq_interface_.issue_fifo_wr_ptr << 4;
-
-    if (cq_interface_.issue_fifo_wr_ptr + push_size_16B >= cq_interface_.issue_fifo_limit) {
-        this->wrap_issue_queue_wr_ptr();
-    } else {
-        cq_interface_.issue_fifo_wr_ptr += push_size_16B;
-    }
-
-    backing_.issue_queue_pushed(cq_id_, start_addr, push_size_16B << 4, cq_interface_.issue_fifo_wr_ptr);
+    const uint32_t start_addr = cq_interface_.issue_queue_push_back(push_size_B, backing_.issue_alignment());
+    backing_.issue_queue_pushed(
+        cq_id_, start_addr, align(push_size_B, backing_.issue_alignment()), cq_interface_.issue_fifo_wr_ptr);
 }
 
-void HostCq::wrap_issue_queue_wr_ptr() {
-    cq_interface_.issue_fifo_wr_ptr = issue_queue_base_16B();
-    cq_interface_.issue_fifo_wr_toggle = not cq_interface_.issue_fifo_wr_toggle;
-}
+void HostCq::wrap_issue_queue_wr_ptr() { cq_interface_.wrap_issue_queue_wr_ptr(); }
 
 void HostCq::completion_queue_pop_front(uint32_t num_pages_read) {
     uint32_t data_read_B = num_pages_read * DispatchSettings::TRANSFER_PAGE_SIZE;
@@ -84,7 +66,7 @@ void* HostCq::completion_queue_ptr() const {
 }
 
 void HostCq::reset() {
-    cq_interface_.issue_fifo_wr_ptr = issue_queue_base_16B();
+    cq_interface_.issue_fifo_wr_ptr = cq_interface_.issue_queue_base_16B();
     cq_interface_.issue_fifo_wr_toggle = false;
     cq_interface_.completion_fifo_rd_ptr = cq_interface_.issue_fifo_limit;
     cq_interface_.completion_fifo_rd_toggle = false;
