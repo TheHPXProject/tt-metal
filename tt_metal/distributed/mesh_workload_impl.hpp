@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -327,6 +328,10 @@ public:
     // Compile/finalize the workload and commit its kernel binaries to DRAM without executing it.
     // The returned owner must remain alive while commands referencing the binary addresses may execute.
     std::shared_ptr<MeshBuffer> prepare_for_command_list(MeshCommandQueue& mesh_cq);
+    // The kernel binaries that load_binaries() writes, for each program its device range and words, at the start of
+    // the binary buffer. For keeping host copies of command lists (CommandListBuilder::set_keep_host_copy).
+    std::vector<std::pair<MeshCoordinateRange, std::reference_wrapper<const std::vector<uint32_t>>>> kernel_binaries()
+        const;
     const std::unordered_set<SubDeviceId>& determine_sub_device_ids(MeshDevice* mesh_device);
     // Refuses a workload that is not on exactly one sub-device, saying what puts it on each.
     void check_single_sub_device(MeshDevice* mesh_device);

@@ -874,6 +874,15 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
     }
 }
 
+std::vector<std::pair<MeshCoordinateRange, std::reference_wrapper<const std::vector<uint32_t>>>>
+MeshWorkloadImpl::kernel_binaries() const {
+    std::vector<std::pair<MeshCoordinateRange, std::reference_wrapper<const std::vector<uint32_t>>>> result;
+    for (const auto& [device_range, program] : programs_) {
+        result.emplace_back(device_range, std::cref(program.impl().get_program_transfer_info().binary_data));
+    }
+    return result;
+}
+
 std::shared_ptr<MeshBuffer> MeshWorkloadImpl::prepare_for_command_list(MeshCommandQueue& mesh_cq) {
     auto* mesh_device = mesh_cq.device();
     TT_FATAL(mesh_device != nullptr, "Cannot prepare a MeshWorkload using a command queue without a MeshDevice");

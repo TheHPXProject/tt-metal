@@ -20,6 +20,13 @@ GENERATE_FBS_HEADER(
     OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/api/tt-metalium/serialized_descriptors/
 )
 set(API_GENERATED_HEADERS ${FBS_GENERATED_HEADER_FILE})
+# CommandList::save(): a command list for replaying it without this runtime
+GENERATE_FBS_HEADER(
+    api/tt-metalium/serialized_descriptors/command_list_image.fbs
+    TARGET TT::Metalium
+    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/api/tt-metalium/serialized_descriptors/
+)
+list(APPEND API_GENERATED_HEADERS ${FBS_GENERATED_HEADER_FILE})
 
 add_custom_target(
     metalium_GeneratedHeaders
@@ -63,6 +70,7 @@ configure_file(
 
 set_source_files_properties(
     api/tt-metalium/serialized_descriptors/mesh_coordinate.fbs
+    api/tt-metalium/serialized_descriptors/command_list_image.fbs
     PROPERTIES
         SKIP_LINTING
             ON

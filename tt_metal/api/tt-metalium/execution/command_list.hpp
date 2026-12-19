@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <vector>
@@ -139,6 +140,15 @@ public:
     void clear();
 
     /**
+     * @brief Keeps host copies of what the built lists put into DRAM, so that CommandList::save() can write them.
+     * Off by default. Applies to workloads added after the call: the kernel binaries that add() uploads, and the
+     * command streams of build(). Works on a mock device too, where nothing reaches a chip.
+     *
+     * @param keep  Whether to keep the copies.
+     */
+    void set_keep_host_copy(bool keep);
+
+    /**
      * @brief Implementation object, for Metal's experimental extensions of the builder. Not part of the stable API.
      */
     detail::CommandListBuilderImpl& impl();
@@ -179,6 +189,17 @@ public:
      * @param blocking  If true, waits until the patch has been written.
      */
     void update_args(const CmdListArgPatch& patch, bool blocking = false);
+
+    /**
+     * @brief Writes the list for replaying it without this runtime, as a CommandListImage flatbuffer
+     * (tt-metalium/serialized_descriptors/command_list_image.fbs): its command streams and kernel binaries with their
+     * DRAM addresses, its parameters with the places they patch, and the settings the replay command needs. The
+     * parameters' values are those of the last update_args().
+     * Requires a list built with CommandListBuilder::set_keep_host_copy(true), and no Tensor prefetcher requests.
+     *
+     * @param out   Stream to write the flatbuffer to.
+     */
+    void save(std::ostream& out) const;
 
 private:
     friend class detail::CommandListBuilderImpl;

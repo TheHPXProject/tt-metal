@@ -11,12 +11,14 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <unordered_map>
 #include <utility>
 
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/serialized_descriptors/command_list_image_generated.h>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 #include <tt_stl/fmt.hpp>
@@ -184,6 +186,24 @@ struct CommandListAssembly {
     CommandListDescriptor descriptor;
     std::vector<CommandListData> serialized_ranges;
     CommandListParameterRegistry registry;
+};
+
+// Host copy of the kernel binaries of one program, as add() uploaded them.
+struct CommandListBinariesCopy {
+    MeshCoordinateRange device_range = MeshCoordinateRange(MeshShape(0, 0));
+    DeviceAddr address = 0;
+    uint32_t page_size = 0;
+    BufferType buffer_type = BufferType::DRAM;
+    std::vector<uint32_t> words;
+};
+
+// Host copies of what a command list puts into DRAM, kept only when the builder was asked to
+// (CommandListBuilder::set_keep_host_copy), for CommandList::save(). On a mock device they are the only copies: the
+// writes reach no chip.
+struct CommandListHostCopy {
+    // The command streams as build() serialized them, indexed like CommandListParameterRegistry::device_ranges
+    std::vector<CommandListData> streams;
+    std::vector<CommandListBinariesCopy> binaries;
 };
 
 }  // namespace detail
@@ -372,6 +392,7 @@ public:
     CommandList build(MeshCommandQueue& cq) const;
     MeshDevice& device() const;
     void clear();
+    void set_keep_host_copy(bool keep) { keep_host_copy = keep; }
 
 private:
     struct OfflineDispatchState;
@@ -411,6 +432,9 @@ private:
     std::vector<BoundTensorFootprint> tensor_regions;
     std::unordered_map<CmdListTensorArgName, std::vector<size_t>> tensor_region_slots;
     distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests;
+    // See CommandListBuilder::set_keep_host_copy(). binaries_copy holds the binaries of the workloads added since.
+    bool keep_host_copy = false;
+    std::vector<CommandListBinariesCopy> binaries_copy;
 };
 
 }  // namespace detail
@@ -425,12 +449,14 @@ public:
         detail::CommandListParameterRegistry registry,
         distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests,
         uint8_t cq_id,
-        SubDeviceManagerId sub_device_manager_id);
+        SubDeviceManagerId sub_device_manager_id,
+        std::shared_ptr<const detail::CommandListHostCopy> host_copy);
     ~Impl();
 
     void deallocate();
     void replay(bool blocking, bool check_dram_overlap) const;
     void update_args(const CmdListArgPatch& patch, bool blocking);
+    void save(std::ostream& out) const;
     MeshDevice& get_device() const;
     MeshCommandQueue& get_command_queue() const;
 
@@ -450,6 +476,8 @@ private:
     distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests;
     uint8_t bound_cq_id = 0;
     SubDeviceManagerId sub_device_manager_id;
+    // Null unless the builder kept host copies; shared by the lists one builder built from the same workloads.
+    std::shared_ptr<const detail::CommandListHostCopy> host_copy;
     bool valid = true;
 };
 
@@ -461,7 +489,8 @@ CommandList::Impl::Impl(
     detail::CommandListParameterRegistry registry,
     distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests,
     uint8_t cq_id,
-    SubDeviceManagerId sub_device_manager_id) :
+    SubDeviceManagerId sub_device_manager_id,
+    std::shared_ptr<const detail::CommandListHostCopy> host_copy) :
     mesh_device(&mesh_device),
     descriptor(std::move(descriptor)),
     command_buffer(std::move(command_buffer)),
@@ -469,7 +498,8 @@ CommandList::Impl::Impl(
     registry(std::move(registry)),
     tensor_prefetcher_requests(std::move(tensor_prefetcher_requests)),
     bound_cq_id(cq_id),
-    sub_device_manager_id(sub_device_manager_id) {
+    sub_device_manager_id(sub_device_manager_id),
+    host_copy(std::move(host_copy)) {
     mesh_device.impl().register_command_list();
 }
 
@@ -496,6 +526,7 @@ void CommandList::Impl::release_resources() noexcept {
     retained_binary_buffers.clear();
     registry = {};
     tensor_prefetcher_requests = {};
+    host_copy.reset();
     valid = false;
     mesh_device->impl().unregister_command_list();
 }
@@ -646,6 +677,153 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
     if (blocking) {
         cq.finish();
     }
+}
+
+void CommandList::Impl::save(std::ostream& out) const {
+    namespace fb = distributed::flatbuffer;
+    validate();
+    TT_FATAL(
+        host_copy != nullptr,
+        "CommandList::save() needs a list built with CommandListBuilder::set_keep_host_copy(true)");
+    // The replayer would have to queue these on the Tensor prefetcher before each replay; not part of the image.
+    TT_FATAL(
+        tensor_prefetcher_requests.requests.empty(),
+        "CommandList::save() does not support lists with Tensor prefetcher requests");
+    // Bump when the schema changes incompatibly.
+    constexpr uint32_t format_version = 1;
+
+    ::flatbuffers::FlatBufferBuilder fbb;
+    auto coordinate = [&](const distributed::MeshCoordinate& coord) {
+        const auto values = coord.coords();
+        return fb::CreateMeshCoordinate(fbb, fbb.CreateVector(values.data(), values.size()));
+    };
+    auto device_range = [&](const MeshCoordinateRange& range) {
+        return fb::CreateCommandListDeviceRange(fbb, coordinate(range.start_coord()), coordinate(range.end_coord()));
+    };
+
+    const auto command_buffer_image = fb::CreateCommandListBuffer(
+        fbb,
+        command_buffer->address(),
+        static_cast<uint32_t>(command_buffer->page_size()),
+        static_cast<uint32_t>(command_buffer->num_pages()),
+        static_cast<uint8_t>(command_buffer->device_local_config().buffer_type));
+
+    // The streams with the parameters' current values: update_args() keeps the current contents of every window it
+    // patches in the registry, the host copy has the values of build().
+    std::vector<::flatbuffers::Offset<fb::CommandListStream>> streams;
+    for (size_t range = 0; range < host_copy->streams.size(); ++range) {
+        std::vector<uint32_t> words = host_copy->streams[range].data;
+        if (range < registry.windows.size()) {
+            for (const auto& [offset, window] : registry.windows[range]) {
+                for (size_t i = 0; i < window.size() && offset / sizeof(uint32_t) + i < words.size(); ++i) {
+                    words[offset / sizeof(uint32_t) + i] = window[i];
+                }
+            }
+        }
+        const auto devices = device_range(host_copy->streams[range].device_range);
+        streams.push_back(fb::CreateCommandListStream(fbb, devices, fbb.CreateVector(words)));
+    }
+
+    std::vector<::flatbuffers::Offset<fb::CommandListBinaries>> binaries;
+    for (const auto& copy : host_copy->binaries) {
+        const uint32_t size = copy.words.size() * sizeof(uint32_t);
+        const auto devices = device_range(copy.device_range);
+        const auto buffer = fb::CreateCommandListBuffer(
+            fbb,
+            copy.address,
+            copy.page_size,
+            (size + copy.page_size - 1) / copy.page_size,
+            static_cast<uint8_t>(copy.buffer_type));
+        binaries.push_back(fb::CreateCommandListBinaries(fbb, devices, buffer, fbb.CreateVector(copy.words)));
+    }
+
+    // Parameters sorted by kind and name, so that the same list always gives the same file.
+    std::vector<::flatbuffers::Offset<fb::CommandListArg>> args;
+    auto targets_of = [&](const std::vector<detail::PatchTarget>& targets) {
+        std::vector<::flatbuffers::Offset<fb::CommandListPatchTarget>> result;
+        result.reserve(targets.size());
+        for (const auto& target : targets) {
+            result.push_back(fb::CreateCommandListPatchTarget(
+                fbb, static_cast<uint32_t>(target.range_index), target.stream_offset, target.num_words));
+        }
+        return fbb.CreateVector(result);
+    };
+    auto add_args = [&](const auto& targets_by_name, fb::CommandListArgKind kind) {
+        std::map<std::string, const std::vector<detail::PatchTarget>*> sorted;
+        for (const auto& [name, targets] : targets_by_name) {
+            sorted.emplace(*name, &targets);
+        }
+        for (const auto& [name, targets] : sorted) {
+            const auto name_offset = fbb.CreateString(name);
+            const auto targets_offset = targets_of(*targets);
+            args.push_back(fb::CreateCommandListArg(fbb, name_offset, kind, targets_offset));
+        }
+    };
+    add_args(registry.runtime_targets, fb::CommandListArgKind::Runtime);
+    add_args(registry.common_runtime_targets, fb::CommandListArgKind::CommonRuntime);
+    {
+        std::map<std::string, const std::vector<detail::TensorPatchTarget>*> sorted;
+        for (const auto& [name, targets] : registry.tensor_targets) {
+            sorted.emplace(*name, &targets);
+        }
+        for (const auto& [name, targets] : sorted) {
+            // The words after the base address, as EmitBindingCrtaValues() writes them; the same for every target
+            // of a parameter, as all have to match its TensorSpec.
+            auto field = fb::CommandListTensorField::None;
+            std::vector<detail::PatchTarget> plain;
+            for (const auto& [target, binding] : *targets) {
+                plain.push_back(target);
+                if (binding->binding.num_runtime_field_crta_words != 0) {
+                    field = binding->binding.runtime_field_is_page_size ? fb::CommandListTensorField::PageSize
+                                                                        : fb::CommandListTensorField::Shape;
+                }
+            }
+            const auto name_offset = fbb.CreateString(name);
+            const auto targets_offset = targets_of(plain);
+            args.push_back(
+                fb::CreateCommandListArg(fbb, name_offset, fb::CommandListArgKind::Tensor, targets_offset, field));
+        }
+    }
+
+    std::vector<::flatbuffers::Offset<fb::CommandListTensorRegion>> regions;
+    for (const auto& region : registry.tensor_regions) {
+        regions.push_back(fb::CreateCommandListTensorRegion(
+            fbb, static_cast<uint8_t>(region.buffer_type), region.address, region.size_per_bank));
+    }
+
+    // In the order of sub_device_ids(), the order the replay passes them in.
+    std::vector<::flatbuffers::Offset<fb::CommandListWorkers>> workers;
+    for (const auto sub_device_id : descriptor.sub_device_ids()) {
+        const auto& worker = descriptor.worker_descriptors().at(sub_device_id);
+        workers.push_back(fb::CreateCommandListWorkers(
+            fbb,
+            static_cast<uint8_t>(*sub_device_id),
+            worker.num_completion_worker_cores,
+            worker.num_traced_programs_needing_go_signal_multicast,
+            worker.num_traced_programs_needing_go_signal_unicast));
+    }
+
+    const auto streams_offset = fbb.CreateVector(streams);
+    const auto binaries_offset = fbb.CreateVector(binaries);
+    const auto args_offset = fbb.CreateVector(args);
+    const auto regions_offset = fbb.CreateVector(regions);
+    const auto workers_offset = fbb.CreateVector(workers);
+    const auto image = fb::CreateCommandListImage(
+        fbb,
+        format_version,
+        static_cast<uint32_t>(mesh_device->arch()),
+        static_cast<uint32_t>(mesh_device->allocator()->get_num_banks(BufferType::DRAM)),
+        registry.window_size,
+        command_buffer_image,
+        streams_offset,
+        binaries_offset,
+        args_offset,
+        regions_offset,
+        workers_offset,
+        bound_cq_id);
+    fb::FinishCommandListImageBuffer(fbb, image);
+    out.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), static_cast<std::streamsize>(fbb.GetSize()));
+    TT_FATAL(out.good(), "CommandList::save() could not write the image");
 }
 
 MeshDevice& CommandList::Impl::get_device() const {
@@ -1172,6 +1350,22 @@ void CommandListBuilderImpl::add(
     }
     staged_nodes.push_back(std::move(staged_node));
     if (binary_buffer) {
+        if (keep_host_copy) {
+            // What load_binaries() wrote: each program's binaries at the start of the shared binary buffer, on that
+            // program's devices
+            const auto& config = binary_buffer->device_local_config();
+            for (const auto& [device_range, binaries] : workload.impl().kernel_binaries()) {
+                const auto& words = binaries.get();
+                if (!words.empty()) {
+                    binaries_copy.push_back(
+                        {.device_range = device_range,
+                         .address = binary_buffer->address(),
+                         .page_size = static_cast<uint32_t>(config.page_size),
+                         .buffer_type = config.buffer_type,
+                         .words = words});
+                }
+            }
+        }
         retained_binary_buffers.push_back(std::move(binary_buffer));
     }
     tensor_regions.insert(tensor_regions.end(), new_regions.begin(), new_regions.end());
@@ -1202,6 +1396,11 @@ CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
     assembly.registry.tensor_regions = tensor_regions;
     assembly.registry.tensor_region_slots = tensor_region_slots;
     auto command_buffer = allocate_and_commit(cq, assembly.descriptor, assembly.serialized_ranges);
+    std::shared_ptr<const CommandListHostCopy> host_copy;
+    if (keep_host_copy) {
+        host_copy = std::make_shared<const CommandListHostCopy>(
+            CommandListHostCopy{.streams = assembly.serialized_ranges, .binaries = binaries_copy});
+    }
     return CommandList(std::make_unique<CommandList::Impl>(
         mesh_device,
         std::move(assembly.descriptor),
@@ -1210,7 +1409,8 @@ CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
         std::move(assembly.registry),
         tensor_prefetcher_requests,
         static_cast<uint8_t>(cq.id()),
-        sub_device_manager_id));
+        sub_device_manager_id,
+        std::move(host_copy)));
 }
 
 MeshDevice& CommandListBuilderImpl::device() const { return mesh_device; }
@@ -1222,6 +1422,7 @@ void CommandListBuilderImpl::clear() {
     tensor_regions.clear();
     tensor_region_slots.clear();
     tensor_prefetcher_requests = {};
+    binaries_copy.clear();
 }
 
 }  // namespace detail
@@ -1253,6 +1454,11 @@ void CommandListBuilder::clear() {
     impl_->clear();
 }
 
+void CommandListBuilder::set_keep_host_copy(bool keep) {
+    TT_FATAL(impl_ != nullptr, "CommandListBuilder has been moved from");
+    impl_->set_keep_host_copy(keep);
+}
+
 detail::CommandListBuilderImpl& CommandListBuilder::impl() {
     TT_FATAL(impl_ != nullptr, "CommandListBuilder has been moved from");
     return *impl_;
@@ -1271,6 +1477,11 @@ void CommandList::replay(bool blocking, bool check_dram_overlap) const {
 void CommandList::update_args(const CmdListArgPatch& patch, bool blocking) {
     TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
     impl_->update_args(patch, blocking);
+}
+
+void CommandList::save(std::ostream& out) const {
+    TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
+    impl_->save(out);
 }
 
 MeshDevice& CommandList::device() const {

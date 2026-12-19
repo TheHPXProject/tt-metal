@@ -11,6 +11,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -24,6 +25,7 @@
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/allocator.hpp>
 #include <tt-metalium/execution/command_list.hpp>
+#include <tt-metalium/serialized_descriptors/command_list_image_generated.h>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -41,6 +43,7 @@
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
+#include "tt_metal/impl/context/metal_context.hpp"
 
 namespace tt::tt_metal::experimental::test {
 namespace {
@@ -593,6 +596,120 @@ TEST_F(CommandListTest, UpdatesTensorArgumentForSubsequentReplays) {
     write_tensor(output, zeros);
     EnqueueCommandList(cq, command_list, /*blocking=*/true);
     EXPECT_EQ(read_tensor(output), data_b);
+}
+
+// Reads the words of a DRAM buffer of the image through a view at its address, page by page as interleaved.
+std::vector<uint32_t> read_image_buffer(
+    MeshDevice& mesh_device, const distributed::flatbuffer::CommandListBuffer& image, uint32_t num_words) {
+    const auto view = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = static_cast<DeviceAddr>(image.num_pages()) * image.page_size()},
+        DeviceLocalBufferConfig{
+            .page_size = image.page_size(), .buffer_type = static_cast<BufferType>(image.buffer_type())},
+        &mesh_device,
+        image.address());
+    std::vector<uint32_t> words;
+    ::tt::tt_metal::slow_dispatch::ReadFromBuffer(*view, words);
+    words.resize(num_words);
+    return words;
+}
+
+TEST_F(CommandListTest, SavesAnImageForReplayWithoutTheRuntime) {
+    // The loopback of UpdatesTensorArgumentForSubsequentReplays, with input A bound when recording and the input
+    // patchable.
+    constexpr uint32_t num_pages = 2;
+    const auto tensor_spec = dram_tensor_spec(num_pages);
+    MeshTensor input_a = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor input_b = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    auto workload = make_loopback_workload(*mesh_device_, input_a, output, "image");
+    const CmdListTensorArgName input_param{"input"};
+    auto& cq = mesh_device_->mesh_command_queue(0);
+
+    // Without host copies there is nothing to save.
+    {
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload, patchable_input(workload.get_programs().begin()->second, input_param));
+        auto command_list = builder.build(cq);
+        std::ostringstream out;
+        EXPECT_THAT(
+            [&] { command_list.save(out); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("set_keep_host_copy(true)")));
+    }
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.set_keep_host_copy(true);
+    builder.add(cq, workload, patchable_input(workload.get_programs().begin()->second, input_param));
+    auto command_list = builder.build(cq);
+
+    auto save = [&] {
+        std::ostringstream out;
+        command_list.save(out);
+        return out.str();
+    };
+    namespace fb = distributed::flatbuffer;
+    auto image_of = [](const std::string& bytes) {
+        ::flatbuffers::Verifier verifier(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+        EXPECT_TRUE(fb::VerifyCommandListImageBuffer(verifier));
+        return fb::GetCommandListImage(bytes.data());
+    };
+    const std::string first = save();
+    const auto* image = image_of(first);
+    EXPECT_TRUE(fb::CommandListImageBufferHasIdentifier(first.data()));
+    EXPECT_EQ(image->format_version(), 1u);
+    EXPECT_EQ(image->num_dram_banks(), mesh_device_->allocator()->get_num_banks(BufferType::DRAM));
+    EXPECT_EQ(image->cq_id(), 0u);
+    EXPECT_NE(image->command_buffer()->address(), 0u);
+    ASSERT_EQ(image->streams()->size(), 1u);
+    const auto* stream = image->streams()->Get(0)->words();
+    EXPECT_LE(
+        stream->size() * sizeof(uint32_t),
+        static_cast<size_t>(image->command_buffer()->num_pages()) * image->command_buffer()->page_size());
+    ASSERT_GE(image->binaries()->size(), 1u);
+    EXPECT_GT(image->binaries()->Get(0)->words()->size(), 0u);
+    ASSERT_GE(image->workers()->size(), 1u);
+
+    // The one parameter, its words in the stream: the base address of the tensor, then possibly a field.
+    ASSERT_EQ(image->args()->size(), 1u);
+    const auto* arg = image->args()->Get(0);
+    EXPECT_EQ(arg->name()->str(), "input");
+    EXPECT_EQ(arg->kind(), fb::CommandListArgKind::Tensor);
+    ASSERT_GE(arg->targets()->size(), 1u);
+    auto address_at = [](const fb::CommandListImage& image, const fb::CommandListPatchTarget& target) {
+        const auto* words = image.streams()->Get(target.stream())->words();
+        EXPECT_LT(target.offset() / sizeof(uint32_t), words->size());
+        return words->Get(target.offset() / sizeof(uint32_t));
+    };
+    for (const auto* target : *arg->targets()) {
+        EXPECT_EQ(target->stream(), 0u);
+        EXPECT_EQ(address_at(*image, *target), input_a.mesh_buffer().address());
+    }
+    // Input A, input B and the output are recorded as the regions the list uses.
+    EXPECT_GE(image->tensor_regions()->size(), 2u);
+
+    // The same list gives the same file; after update_args() the file has the new values.
+    EXPECT_EQ(save(), first);
+    command_list.update_args(
+        CmdListArgPatch{.tensor_args = {{input_param, m2::ProgramRunArgs::TensorArgument{input_b}}}},
+        /*blocking=*/true);
+    const std::string second = save();
+    const auto* patched = image_of(second);
+    for (const auto* target : *patched->args()->Get(0)->targets()) {
+        EXPECT_EQ(address_at(*patched, *target), input_b.mesh_buffer().address());
+    }
+
+    // On a device that runs the dispatch firmware, the image holds what is in DRAM. A mock device has no DRAM.
+    if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware()) {
+        return;
+    }
+    const auto* patched_stream = patched->streams()->Get(0)->words();
+    EXPECT_EQ(
+        read_image_buffer(*mesh_device_, *patched->command_buffer(), patched_stream->size()),
+        std::vector<uint32_t>(patched_stream->begin(), patched_stream->end()));
+    for (const auto* binaries : *patched->binaries()) {
+        EXPECT_EQ(
+            read_image_buffer(*mesh_device_, *binaries->buffer(), binaries->words()->size()),
+            std::vector<uint32_t>(binaries->words()->begin(), binaries->words()->end()));
+    }
 }
 
 TEST_F(CommandListTest, UpdatesTensorBindingsThatCrossPatchWindows) {

@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: © 2026 TheHPXProject
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// A built CommandList, written by CommandList::save(), for replaying it without
+// tt-metal's host runtime: everything a replayer has to put into the device's
+// DRAM, the parameters it may patch and where, and what the replay command
+// needs. A replayer must run on a device opened by the same tt-metal version
+// (dispatch firmware and dispatch settings), and must keep the DRAM regions
+// named here free.
+//
+// Buffers are interleaved over the DRAM banks: page i of a buffer lies in bank
+// i % num_dram_banks at address + (i / num_dram_banks) * page_size.
+
+include "tt-metalium/serialized_descriptors/mesh_coordinate.fbs";
+
+namespace tt.tt_metal.distributed.flatbuffer;
+
+// Where a buffer lies in DRAM.
+table CommandListBuffer {
+    address:ulong;
+    page_size:uint;
+    num_pages:uint;
+    // BufferType of the allocation: DRAM, or TRACE (the trace region, also in
+    // DRAM)
+    buffer_type:ubyte;
+}
+
+// The devices of the mesh that one entry applies to, inclusive.
+table CommandListDeviceRange {
+    start:MeshCoordinate;
+    end:MeshCoordinate;
+}
+
+// The command stream for one range of devices, written at the start of the
+// command buffer on each of them. Without padding: the buffer is written in
+// whole pages, the rest of the last page with zeros.
+table CommandListStream {
+    devices:CommandListDeviceRange;
+    words:[uint];
+}
+
+// The kernel binaries of one program, as add() uploaded them.
+table CommandListBinaries {
+    devices:CommandListDeviceRange;
+    buffer:CommandListBuffer;
+    words:[uint];
+}
+
+enum CommandListArgKind : ubyte {
+    Runtime = 0,
+    CommonRuntime = 1,
+    Tensor = 2,
+}
+
+// What a tensor parameter's words hold after its base address.
+enum CommandListTensorField : ubyte {
+    // Only the base address
+    None = 0,
+    // The page size of an interleaved row-major tensor, one word
+    PageSize = 1,
+    // The dynamic shape of a sharded tensor, one word per dimension
+    Shape = 2,
+}
+
+// The words of one parameter in one command stream.
+table CommandListPatchTarget {
+    // Index into CommandListImage.streams
+    stream:uint;
+    // Byte offset of the first word in that stream
+    offset:uint;
+    num_words:uint;
+}
+
+// A parameter of the list (CmdListParameters), with all places it patches.
+table CommandListArg {
+    name:string;
+    kind:CommandListArgKind;
+    targets:[CommandListPatchTarget];
+    // For kind Tensor
+    tensor_field:CommandListTensorField;
+}
+
+// A DRAM region that a recorded program reads or writes (a bound tensor). The
+// list stays valid only while these regions hold the tensors it expects.
+table CommandListTensorRegion {
+    buffer_type:ubyte;
+    address:ulong;
+    size_per_bank:ulong;
+}
+
+// TraceWorkerDescriptor of one sub-device, as the replay command needs it.
+table CommandListWorkers {
+    sub_device_id:ubyte;
+    num_completion_worker_cores:uint;
+    num_traced_programs_needing_go_signal_multicast:uint;
+    num_traced_programs_needing_go_signal_unicast:uint;
+}
+
+table CommandListImage {
+    // Of this schema; bumped on incompatible changes
+    format_version:uint;
+    // tt::ARCH of the device the list was built for
+    arch:uint;
+    num_dram_banks:uint;
+    // Patches are written in aligned windows of this many bytes
+    // (DRAM alignment)
+    patch_window_size:uint;
+    command_buffer:CommandListBuffer;
+    streams:[CommandListStream];
+    binaries:[CommandListBinaries];
+    args:[CommandListArg];
+    tensor_regions:[CommandListTensorRegion];
+    workers:[CommandListWorkers];
+    // Command queue the list is bound to
+    cq_id:ubyte;
+}
+
+root_type CommandListImage;
+file_identifier "TTCL";
