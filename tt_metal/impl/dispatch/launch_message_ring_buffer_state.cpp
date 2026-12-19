@@ -28,10 +28,6 @@ void LaunchMessageRingBufferState::set_unicast_wptr(uint32_t val) {
     unicast_cores_launch_message_wptr_ = val & (dev_msgs::launch_msg_buffer_num_entries - 1);
 }
 
-uint32_t LaunchMessageRingBufferState::get_mcast_wptr() const { return multicast_cores_launch_message_wptr_; }
-
-uint32_t LaunchMessageRingBufferState::get_unicast_wptr() const { return unicast_cores_launch_message_wptr_; }
-
 void LaunchMessageRingBufferState::reset() {
     multicast_cores_launch_message_wptr_ = 0;
     unicast_cores_launch_message_wptr_ = 0;

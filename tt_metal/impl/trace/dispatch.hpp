@@ -15,6 +15,7 @@
 #include "impl/context/context_types.hpp"
 #include "tt-metalium/mesh/sub_device_types.hpp"
 #include "trace_buffer.hpp"
+#include "replay_commands.hpp"
 
 namespace tt::tt_metal {
 class LaunchMessageRingBufferState;
@@ -58,6 +59,13 @@ void issue_trace_commands(
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state);
 
 uint32_t compute_trace_cmd_size(ContextId context_id, uint32_t num_sub_devices);
+
+// The ReplaySettings of the device of cq, for the sub-devices of trace_worker_descriptors: what write_replay_commands()
+// needs, taken from MetalContext and mesh_device.
+ReplaySettings make_replay_settings(
+    distributed::MeshDevice* mesh_device,
+    HostCq& cq,
+    const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors);
 
 void update_worker_state_post_trace_execution(
     const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors,

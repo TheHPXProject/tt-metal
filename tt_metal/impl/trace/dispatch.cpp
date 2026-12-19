@@ -26,6 +26,39 @@
 
 namespace tt::tt_metal::trace_dispatch {
 
+namespace {
+
+// The settings that don't depend on sub-devices.
+ReplaySettings make_basic_replay_settings(MetalContext& metal_ctx) {
+    ReplaySettings settings;
+    settings.alignments = command_alignments(metal_ctx);
+    settings.dispatch_s_enabled = metal_ctx.get_dispatch_query_manager().dispatch_s_enabled();
+    settings.distributed_dispatcher = metal_ctx.get_dispatch_query_manager().distributed_dispatcher();
+    return settings;
+}
+
+}  // namespace
+
+ReplaySettings make_replay_settings(
+    distributed::MeshDevice* mesh_device,
+    HostCq& cq,
+    const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors) {
+    MetalContext& metal_ctx = cq.backing().context();
+    ReplaySettings settings = make_basic_replay_settings(metal_ctx);
+    for (const auto& [id, desc] : trace_worker_descriptors) {
+        auto index = *id;
+        settings.replay_go_signal[index] = cq.backing().env().get_hal().make_go_msg_u32(
+            dev_msgs::RUN_MSG_REPLAY_TRACE, metal_ctx.dispatch_mem_map().get_dispatch_message_update_offset(index));
+        settings.dispatch_stream_index[index] = metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index);
+        // Only used for programs that need the multicast go signal; asked only then, as before
+        if (desc.num_traced_programs_needing_go_signal_multicast) {
+            settings.num_worker_cores[index] = mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, id);
+            settings.has_noc_mcast_txns[index] = mesh_device->impl().has_noc_mcast_txns(id);
+        }
+    }
+    return settings;
+}
+
 void issue_trace_commands(
     distributed::MeshDevice* mesh_device,
     HostCq& cq,
@@ -34,94 +67,22 @@ void issue_trace_commands(
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state) {
     MetalContext& metal_ctx = cq.backing().context();
     void* cmd_region = cq.issue_queue_reserve(dispatch_md.cmd_sequence_sizeB);
-
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, dispatch_md.cmd_sequence_sizeB);
-
-    DispatcherSelect dispatcher_for_go_signal = DispatcherSelect::DISPATCH_MASTER;
-    if (metal_ctx.get_dispatch_query_manager().dispatch_s_enabled()) {
-        uint16_t index_bitmask = 0;
-        for (const auto& id : dispatch_md.sub_device_ids) {
-            index_bitmask |= 1 << *id;
-        }
-        command_sequence.add_notify_dispatch_s_go_signal_cmd(false, index_bitmask);
-        dispatcher_for_go_signal = DispatcherSelect::DISPATCH_SUBORDINATE;
-    }
-
-    for (const auto& [id, desc] : dispatch_md.trace_worker_descriptors) {
-        auto index = *id;
-
-        // Wait to ensure that all kernels have completed. Then send the reset_rd_ptr go_signal.
-        command_sequence.add_dispatch_go_signal_mcast(
-            expected_num_workers_completed[index],
-            cq.backing().env().get_hal().make_go_msg_u32(
-                dev_msgs::RUN_MSG_REPLAY_TRACE, metal_ctx.dispatch_mem_map().get_dispatch_message_update_offset(index)),
-            metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
-            desc.num_traced_programs_needing_go_signal_multicast && mesh_device->impl().has_noc_mcast_txns(id)
-                ? index
-                : CQ_DISPATCH_CMD_GO_NO_MULTICAST_OFFSET,
-            worker_launch_message_buffer_state[index].get_mcast_wptr(),
-            dispatcher_for_go_signal);
-    }
-
-    // Wait to ensure that all workers have reset their read_ptr. dispatch_d will stall until all workers have completed
-    // this step, before sending kernel config data to workers or notifying dispatch_s that its safe to send the
-    // go_signal. Clear the dispatch <--> worker semaphore, since trace starts at 0.
-    for (const auto& [id, desc] : dispatch_md.trace_worker_descriptors) {
-        auto index = *id;
-        uint32_t expected_num_workers = expected_num_workers_completed[index];
-        if (desc.num_traced_programs_needing_go_signal_multicast) {
-            expected_num_workers += mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, id);
-        }
-
-        if (metal_ctx.get_dispatch_query_manager().distributed_dispatcher()) {
-            command_sequence.add_dispatch_wait(
-                CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM | CQ_DISPATCH_CMD_WAIT_FLAG_CLEAR_STREAM,
-                0,
-                metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
-                expected_num_workers,
-                1);
-        }
-        command_sequence.add_dispatch_wait(
-            CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM | CQ_DISPATCH_CMD_WAIT_FLAG_CLEAR_STREAM,
-            0,
-            metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
-            expected_num_workers);
-    }
-
-    uint32_t page_size_log2 = __builtin_ctz(dispatch_md.trace_buffer_page_size);
-    TT_ASSERT(
-        (dispatch_md.trace_buffer_page_size & (dispatch_md.trace_buffer_page_size - 1)) == 0,
-        "Page size must be a power of 2");
-
-    command_sequence.add_prefetch_exec_buf(
-        dispatch_md.trace_buffer_address, page_size_log2, dispatch_md.trace_buffer_num_pages);
-
+    write_replay_commands(
+        command_sequence,
+        make_replay_settings(mesh_device, cq, dispatch_md.trace_worker_descriptors),
+        dispatch_md.trace_worker_descriptors,
+        dispatch_md.sub_device_ids,
+        dispatch_md.trace_buffer_address,
+        dispatch_md.trace_buffer_page_size,
+        dispatch_md.trace_buffer_num_pages,
+        expected_num_workers_completed,
+        worker_launch_message_buffer_state);
     cq.publish(dispatch_md.cmd_sequence_sizeB, /*stall_prefetcher=*/true);
 }
 
 uint32_t compute_trace_cmd_size(ContextId context_id, uint32_t num_sub_devices) {
-    MetalContext& metal_ctx = MetalContext::instance(context_id);
-    const auto& hal = metal_ctx.hal();
-    uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
-    uint32_t go_signals_cmd_size =
-        align(sizeof(CQPrefetchCmd) + sizeof(CQDispatchCmd), pcie_alignment) * num_sub_devices;
-
-    uint32_t cmd_sequence_sizeB =
-        (metal_ctx.get_dispatch_query_manager().dispatch_s_enabled() *
-         hal.get_alignment(
-             HalMemType::HOST)) +  // dispatch_d -> dispatch_s sem update (send only if dispatch_s is running)
-        go_signals_cmd_size +      // go signal cmd
-        ((hal.get_alignment(
-              HalMemType::HOST) +  // wait to ensure that reset go signal was processed (dispatch_d)
-                                   // when dispatch_s and dispatch_d are running on 2 cores, workers update dispatch_s.
-                                   // dispatch_s is responsible for resetting worker count and giving dispatch_d the
-                                   // latest worker state. This is encapsulated in the dispatch_s wait command (only to
-                                   // be sent when dispatch is distributed on 2 cores)
-          (metal_ctx.get_dispatch_query_manager().distributed_dispatcher()) * hal.get_alignment(HalMemType::HOST)) *
-         num_sub_devices) +
-        hal.get_alignment(HalMemType::HOST);  // CQ_PREFETCH_CMD_EXEC_BUF
-
-    return cmd_sequence_sizeB;
+    return replay_command_size(make_basic_replay_settings(MetalContext::instance(context_id)), num_sub_devices);
 }
 
 void update_worker_state_post_trace_execution(

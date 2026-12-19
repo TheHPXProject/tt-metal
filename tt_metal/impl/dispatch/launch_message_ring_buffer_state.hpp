@@ -21,9 +21,10 @@ public:
 
     void set_unicast_wptr(uint32_t val);
 
-    uint32_t get_mcast_wptr() const;
+    // Inline, so that code reading the state doesn't need the HAL that the setters use
+    uint32_t get_mcast_wptr() const { return multicast_cores_launch_message_wptr_; }
 
-    uint32_t get_unicast_wptr() const;
+    uint32_t get_unicast_wptr() const { return unicast_cores_launch_message_wptr_; }
 
     void reset();
 
