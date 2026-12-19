@@ -45,6 +45,10 @@ public:
 
     void wrap_issue_queue_wr_ptr();
 
+    // Continues the issue queue where another writer left it, such as tt_metal_replay: the write pointer in 16 B words,
+    // and its toggle.
+    void set_issue_queue_write_ptr(uint32_t wr_ptr_16B, bool wr_toggle);
+
     uint32_t issue_queue_size() const { return cq_interface_.issue_fifo_size << 4; }
 
     uint32_t issue_queue_limit() const { return cq_interface_.issue_fifo_limit << 4; }

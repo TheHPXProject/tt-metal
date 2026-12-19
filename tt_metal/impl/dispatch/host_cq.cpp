@@ -46,6 +46,18 @@ void HostCq::issue_queue_push_back(uint32_t push_size_B) {
 
 void HostCq::wrap_issue_queue_wr_ptr() { cq_interface_.wrap_issue_queue_wr_ptr(); }
 
+void HostCq::set_issue_queue_write_ptr(uint32_t wr_ptr_16B, bool wr_toggle) {
+    TT_FATAL(
+        wr_ptr_16B >= cq_interface_.issue_queue_base_16B() && wr_ptr_16B < cq_interface_.issue_fifo_limit,
+        "Write pointer {} is outside the issue queue [{}, {}) of CQ {}",
+        wr_ptr_16B,
+        cq_interface_.issue_queue_base_16B(),
+        cq_interface_.issue_fifo_limit,
+        cq_id_);
+    cq_interface_.issue_fifo_wr_ptr = wr_ptr_16B;
+    cq_interface_.issue_fifo_wr_toggle = wr_toggle;
+}
+
 void HostCq::completion_queue_pop_front(uint32_t num_pages_read) {
     uint32_t data_read_B = num_pages_read * DispatchSettings::TRANSFER_PAGE_SIZE;
     uint32_t data_read_16B = data_read_B >> 4;

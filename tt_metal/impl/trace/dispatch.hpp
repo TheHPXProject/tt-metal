@@ -67,6 +67,11 @@ ReplaySettings make_replay_settings(
     HostCq& cq,
     const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors);
 
+// The ReplaySettings of the device of cq for sub_device_ids, all of them filled in, for a replayer outside this runtime
+// that may replay any list on them (tt_metal_replay).
+ReplaySettings make_replay_settings(
+    distributed::MeshDevice* mesh_device, HostCq& cq, const std::vector<SubDeviceId>& sub_device_ids);
+
 void update_worker_state_post_trace_execution(
     const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& trace_worker_descriptors,
     DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,

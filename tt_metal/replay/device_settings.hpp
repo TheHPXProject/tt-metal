@@ -20,8 +20,9 @@ struct DramBank {
     uint32_t noc_y = 0;
     // its encoding in dispatch commands: IDevice::get_noc_unicast_encoding(k_dispatch_downstream_noc, core)
     uint32_t noc_xy = 0;
-    // the bank's offset, added to a buffer's address: Buffer::page_address(bank, 0) - Buffer::address()
-    uint64_t offset = 0;
+    // the bank's offset, added to a buffer's address: Allocator::get_bank_offset(), Buffer::page_address(bank, 0) -
+    // Buffer::address()
+    int64_t offset = 0;
 };
 
 // What a replayer needs to know of the opened device, beyond its command queues. tt-metal's host runtime has these

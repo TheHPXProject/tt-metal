@@ -1735,6 +1735,30 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
     }
 }
 
+DispatchArray<uint32_t> FDMeshCommandQueue::expected_num_workers_completed() const {
+    return expected_num_workers_completed_;
+}
+
+DispatchArray<LaunchMessageRingBufferState> FDMeshCommandQueue::worker_launch_message_buffer_state() const {
+    return cq_shared_state_->worker_launch_message_buffer_state;
+}
+
+void FDMeshCommandQueue::take_back_worker_state(
+    const DispatchArray<uint32_t>& expected_num_workers_completed,
+    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state) {
+    auto lock = lock_api_function_();
+    expected_num_workers_completed_ = expected_num_workers_completed;
+    cq_shared_state_->worker_launch_message_buffer_state = worker_launch_message_buffer_state;
+    // What the other writer's programs used of the config buffers isn't known, so all of it counts as used, as after
+    // a replay (update_worker_state_post_trace_execution()).
+    for (uint32_t index = 0; index < config_buffer_mgr_.size(); ++index) {
+        config_buffer_mgr_[index].mark_completely_full(expected_num_workers_completed_[index]);
+    }
+    // The replayed commands bypassed the host's view of the prefetcher cache, as in submit_replay_buffer().
+    this->reset_prefetcher_cache_manager();
+    in_use_ = true;
+}
+
 void FDMeshCommandQueue::drain_device_work() {
     auto lock = lock_api_function_();
     this->finish_nolock();

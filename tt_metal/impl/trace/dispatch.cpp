@@ -37,6 +37,20 @@ ReplaySettings make_basic_replay_settings(MetalContext& metal_ctx) {
     return settings;
 }
 
+// The settings of sub-device id; those of its workers only with_workers.
+void add_sub_device_replay_settings(
+    ReplaySettings& settings, distributed::MeshDevice* mesh_device, HostCq& cq, SubDeviceId id, bool with_workers) {
+    MetalContext& metal_ctx = cq.backing().context();
+    auto index = *id;
+    settings.replay_go_signal[index] = cq.backing().env().get_hal().make_go_msg_u32(
+        dev_msgs::RUN_MSG_REPLAY_TRACE, metal_ctx.dispatch_mem_map().get_dispatch_message_update_offset(index));
+    settings.dispatch_stream_index[index] = metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index);
+    if (with_workers) {
+        settings.num_worker_cores[index] = mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, id);
+        settings.has_noc_mcast_txns[index] = mesh_device->impl().has_noc_mcast_txns(id);
+    }
+}
+
 }  // namespace
 
 ReplaySettings make_replay_settings(
@@ -46,15 +60,18 @@ ReplaySettings make_replay_settings(
     MetalContext& metal_ctx = cq.backing().context();
     ReplaySettings settings = make_basic_replay_settings(metal_ctx);
     for (const auto& [id, desc] : trace_worker_descriptors) {
-        auto index = *id;
-        settings.replay_go_signal[index] = cq.backing().env().get_hal().make_go_msg_u32(
-            dev_msgs::RUN_MSG_REPLAY_TRACE, metal_ctx.dispatch_mem_map().get_dispatch_message_update_offset(index));
-        settings.dispatch_stream_index[index] = metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index);
         // Only used for programs that need the multicast go signal; asked only then, as before
-        if (desc.num_traced_programs_needing_go_signal_multicast) {
-            settings.num_worker_cores[index] = mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, id);
-            settings.has_noc_mcast_txns[index] = mesh_device->impl().has_noc_mcast_txns(id);
-        }
+        add_sub_device_replay_settings(
+            settings, mesh_device, cq, id, desc.num_traced_programs_needing_go_signal_multicast != 0);
+    }
+    return settings;
+}
+
+ReplaySettings make_replay_settings(
+    distributed::MeshDevice* mesh_device, HostCq& cq, const std::vector<SubDeviceId>& sub_device_ids) {
+    ReplaySettings settings = make_basic_replay_settings(cq.backing().context());
+    for (const auto id : sub_device_ids) {
+        add_sub_device_replay_settings(settings, mesh_device, cq, id, /*with_workers=*/true);
     }
     return settings;
 }

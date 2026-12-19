@@ -333,6 +333,17 @@ public:
         const std::function<void()>& before_submit);
     // Overwrite parts of a command-list buffer. Ordered after earlier replays, and later replays read the new bytes.
     void enqueue_command_list_patch(const MeshBuffer& buffer, ttsl::Span<const MeshBufferPatch> patches);
+
+    // The workers' state as this queue keeps it between what it sends them, for handing the queue to a writer outside
+    // this runtime, such as tt_metal_replay. The queue must be idle.
+    DispatchArray<uint32_t> expected_num_workers_completed() const;
+    DispatchArray<LaunchMessageRingBufferState> worker_launch_message_buffer_state() const;
+
+    // Takes the workers' state back from a writer that replayed command lists or traces on this queue, and leaves the
+    // queue as submit_replay_buffer() does: the config buffers are marked full, the prefetcher cache unknown.
+    void take_back_worker_state(
+        const DispatchArray<uint32_t>& expected_num_workers_completed,
+        const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state);
     // Wait until this host's queued device work completes.
     void drain_device_work();
     // Main function (event loop) for the Completion Queue Reader

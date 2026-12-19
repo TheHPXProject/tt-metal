@@ -161,7 +161,10 @@ std::pair<const DramBank*, uint64_t> CommandList::location_of(const Buffer& buff
     const uint32_t page = offset / buffer.page_size;
     const DramBank& bank = device_.dram_banks[page % num_banks];
     const uint64_t aligned_page_size = align(buffer.page_size, device_.dram_alignment);
-    return {&bank, buffer.address + bank.offset + (page / num_banks) * aligned_page_size + (offset % buffer.page_size)};
+    return {
+        &bank,
+        buffer.address + static_cast<uint64_t>(bank.offset) + (page / num_banks) * aligned_page_size +
+            (offset % buffer.page_size)};
 }
 
 void CommandList::write_buffer(DeviceMemory& memory, const Buffer& buffer, const std::vector<uint32_t>& words) const {

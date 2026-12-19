@@ -1,6 +1,7 @@
 set(DISTRIBUTED_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/command_list.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/command_list_patch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/replay_handover.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/distributed.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/distributed_coordinate_translator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mesh_buffer.cpp

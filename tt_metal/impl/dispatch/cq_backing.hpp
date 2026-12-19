@@ -14,6 +14,7 @@
 #include <tt-umd/types/xy_pair.hpp>        // for tt_cxy_pair
 
 #include "aux_region_allocator.hpp"
+#include "fetch_queue.hpp"
 #include "system_memory_cq_interface.hpp"
 
 namespace tt::tt_metal {
@@ -95,6 +96,19 @@ public:
 
     // Publishes command_size_B bytes of the issue queue to the prefetcher.
     virtual void fetch_queue_write(uint32_t command_size_B, uint8_t cq_id, bool stall_prefetcher) = 0;
+
+    // The fetch queue of cq_id as the host writes it: its prefetcher (virtual coordinates), its layout and where the
+    // host is in it. For handing the queue to a writer outside this runtime, such as tt_metal_replay, and back; the
+    // backings without a device have no fetch queue and throw.
+    struct FetchQueueView {
+        tt_cxy_pair prefetcher_core;
+        FetchQueueLayout layout;
+        FetchQueueState state;
+    };
+    virtual FetchQueueView fetch_queue(uint8_t cq_id) const;
+
+    // Continues the fetch queue of cq_id where another writer left it.
+    virtual void set_fetch_queue_state(uint8_t cq_id, const FetchQueueState& state);
 
     // Waits until the device has written past the host's read position; returns the write pointer and toggle.
     virtual uint32_t completion_queue_wait_front(

@@ -234,6 +234,20 @@ public:
         }
     }
 
+    FetchQueueView fetch_queue(uint8_t cq_id) const override {
+        const DispatchCores& cores = dispatch_cores_[cq_id];
+        return {
+            .prefetcher_core = cores.prefetcher_core,
+            .layout = cores.fetch_queue.layout(),
+            .state = cores.fetch_queue.state(),
+        };
+    }
+
+    void set_fetch_queue_state(uint8_t cq_id, const FetchQueueState& state) override {
+        DispatchCores& cores = dispatch_cores_[cq_id];
+        cores.fetch_queue = FetchQueueWriter(cores.fetch_queue.layout(), state);
+    }
+
     void fetch_queue_write(uint32_t command_size_B, uint8_t cq_id, bool stall_prefetcher) override {
         DispatchCores& cores = dispatch_cores_[cq_id];
         const uint32_t entry_val = cores.fetch_queue.entry(command_size_B, stall_prefetcher);
@@ -552,6 +566,14 @@ private:
 };
 
 }  // namespace
+
+CqBacking::FetchQueueView CqBacking::fetch_queue(uint8_t /*cq_id*/) const {
+    TT_THROW("This command queue backing has no fetch queue on a device");
+}
+
+void CqBacking::set_fetch_queue_state(uint8_t /*cq_id*/, const FetchQueueState& /*state*/) {
+    TT_THROW("This command queue backing has no fetch queue on a device");
+}
 
 uint32_t CqBacking::cq_base_addr(uint8_t cq_id, uint16_t channel) const {
     return get_absolute_cq_offset(channel, cq_id, cq_size_, is_dram_backed_ ? cq_addr_base_ : 0);
