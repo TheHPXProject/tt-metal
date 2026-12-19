@@ -7,6 +7,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -747,6 +750,46 @@ private:
     ChipId chip_;
 };
 
+// Passes everything on to another DeviceMemory, and keeps a checksum of the writes: FNV-1a over the coordinates, the
+// address, the size and the bytes of each, in this order and little-endian. tt_metal_replay built for another host
+// must give the same for the same files (TT_METAL_REPLAY_SAVE_DIR below).
+class ChecksummedMemory final : public replay::DeviceMemory {
+public:
+    explicit ChecksummedMemory(replay::DeviceMemory& next) : next_(next) {}
+
+    void write(uint32_t noc_x, uint32_t noc_y, uint64_t address, const void* src, size_t size_B) override {
+        const uint64_t size = size_B;
+        add(&noc_x, sizeof(noc_x));
+        add(&noc_y, sizeof(noc_y));
+        add(&address, sizeof(address));
+        add(&size, sizeof(size));
+        add(src, size_B);
+        ++num_writes_;
+        next_.write(noc_x, noc_y, address, src, size_B);
+    }
+
+    void read(uint32_t noc_x, uint32_t noc_y, uint64_t address, void* dst, size_t size_B) override {
+        next_.read(noc_x, noc_y, address, dst, size_B);
+    }
+
+    void fence() override { next_.fence(); }
+    void yield() override { next_.yield(); }
+
+    uint64_t checksum() const { return checksum_; }
+    size_t num_writes() const { return num_writes_; }
+
+private:
+    void add(const void* data, size_t size_B) {
+        for (size_t i = 0; i < size_B; ++i) {
+            checksum_ = (checksum_ ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001b3ull;
+        }
+    }
+
+    replay::DeviceMemory& next_;
+    uint64_t checksum_ = 0xcbf29ce484222325ull;
+    size_t num_writes_ = 0;
+};
+
 TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
     // As on the card: a device with the dispatch firmware, and its command queues in DRAM.
     if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
@@ -826,7 +869,8 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
         replay::save_handover(handover, again);
         EXPECT_EQ(again.str(), file);
         replay::CommandList replayed(image_bytes, handover.device);
-        replay::CommandQueue replay_cq(memory, handover.cq, handover.cq_state);
+        ChecksummedMemory checksummed(memory);
+        replay::CommandQueue replay_cq(checksummed, handover.cq, handover.cq_state);
         // Rejected, changing nothing: a word more than the list holds for the input, and an unknown name.
         std::vector<uint32_t> too_many = words_b;
         too_many.push_back(0);
@@ -839,6 +883,22 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
         replayed.update_args(replay_cq, {.tensor_args = {{"input", words_b}}});
         replayed.replay(replay_cq, handover.workers);
         replay::take_back(*mesh_device_, 0, replay_cq.state(), handover.workers);
+
+        // With TT_METAL_REPLAY_SAVE_DIR, what this round started from and what it wrote, to check a tt_metal_replay
+        // built for another host with: the list, the handover, the words for input B (one per line, hexadecimal),
+        // and the number and the checksum of the writes.
+        if (const char* dir = std::getenv("TT_METAL_REPLAY_SAVE_DIR")) {
+            const std::filesystem::path path(dir);
+            std::filesystem::create_directories(path);
+            std::ofstream(path / "command_list.bin", std::ios::binary) << image;
+            std::ofstream(path / "handover.bin", std::ios::binary) << file;
+            std::ofstream words(path / "input_b.txt");
+            for (uint32_t word : words_b) {
+                words << std::hex << word << '\n';
+            }
+            std::ofstream(path / "writes.txt") << checksummed.num_writes() << ' ' << std::hex << checksummed.checksum()
+                                               << '\n';
+        }
     }
     Finish(cq);
     EXPECT_EQ(read_tensor(output), data_b);

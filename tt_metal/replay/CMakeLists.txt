@@ -110,3 +110,17 @@ if(NOT TT_METAL_REPLAY_STANDALONE)
 endif()
 
 target_link_options(tt_metal_replay PRIVATE "LINKER:--no-undefined")
+
+# On its own, replay_check compares this build with a run on a device (check/replay_check.cpp)
+if(TT_METAL_REPLAY_STANDALONE)
+    add_executable(replay_check check/replay_check.cpp)
+    target_link_libraries(replay_check PRIVATE tt_metal_replay)
+    # the library's headers include tt-metal's, as its sources do
+    target_include_directories(replay_check PRIVATE $<TARGET_PROPERTY:tt_metal_replay,INCLUDE_DIRECTORIES>)
+    target_link_libraries(
+        replay_check
+        PRIVATE
+            fmt::fmt-header-only
+            TT::STL
+    )
+endif()
