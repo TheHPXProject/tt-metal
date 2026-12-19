@@ -25,8 +25,9 @@ target_sources(
         ${PROJECT_SOURCE_DIR}/tt_metal/impl/dispatch/system_memory_cq_interface.cpp
         ${PROJECT_SOURCE_DIR}/tt_metal/impl/dispatch/command_queue_offsets.cpp
         ${PROJECT_SOURCE_DIR}/tt_metal/impl/dispatch/fetch_queue.cpp
-        # the replayer's own: its command queue over DeviceMemory
+        # the replayer's own: its command queue over DeviceMemory, and saved command lists
         command_queue.cpp
+        command_list.cpp
 )
 
 target_include_directories(
@@ -34,8 +35,9 @@ target_include_directories(
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
     PRIVATE
-        # the include paths the shared sources were written for
+        # the include paths the shared sources were written for, and the generated schema of saved command lists
         ${PROJECT_SOURCE_DIR}
+        ${PROJECT_BINARY_DIR}/tt_metal/api
         ${PROJECT_SOURCE_DIR}/tt_metal
         ${PROJECT_SOURCE_DIR}/tt_metal/api
         ${PROJECT_SOURCE_DIR}/tt_metal/impl
@@ -50,6 +52,10 @@ target_link_libraries(
         TT::STL
         tt-logger::tt-logger
         TT::Metalium::HostDevCommon
+        FlatBuffers::FlatBuffers
 )
+
+# The schema's header is generated with TT::Metalium's (GENERATE_FBS_HEADER in tt_metal/CMakeLists.txt).
+add_dependencies(tt_metal_replay tt_metal)
 
 target_link_options(tt_metal_replay PRIVATE "LINKER:--no-undefined")
