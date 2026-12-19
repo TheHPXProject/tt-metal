@@ -24,6 +24,7 @@
 #include <tt_stl/fmt.hpp>
 #include <tt-logger/tt-logger.hpp>
 
+#include "tt_metal/distributed/command_list_patch.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_coord_utils.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
@@ -605,17 +606,17 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
 
     // Words are applied to copies of their windows. The registry keeps the old contents until the patch is enqueued,
     // so a rejected patch leaves the command list unchanged.
-    std::map<std::pair<size_t, uint32_t>, std::vector<uint32_t>> staged_windows;
+    command_list_patch::StagedWindows staged_windows;
     auto stage = [&](const detail::PatchTarget& target, ttsl::Span<const uint32_t> words) {
-        for (uint32_t i = 0; i < words.size(); ++i) {
-            const uint32_t offset = target.stream_offset + i * sizeof(uint32_t);
-            const uint32_t window_offset = offset - offset % registry.window_size;
-            auto [window, inserted] = staged_windows.try_emplace({target.range_index, window_offset});
-            if (inserted) {
-                window->second = registry.windows[target.range_index].at(window_offset);
-            }
-            window->second[(offset - window_offset) / sizeof(uint32_t)] = words[i];
-        }
+        command_list_patch::stage_patch_words(
+            staged_windows,
+            registry.window_size,
+            target.range_index,
+            target.stream_offset,
+            words,
+            [&](size_t stream, uint32_t window_offset) -> const std::vector<uint32_t>& {
+                return registry.windows[stream].at(window_offset);
+            });
     };
 
     for (const auto& [name, value] : patch.runtime_args) {

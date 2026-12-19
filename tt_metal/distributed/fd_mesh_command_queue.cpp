@@ -5,6 +5,7 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt_stl/fmt.hpp>
 #include "fd_mesh_command_queue.hpp"
+#include "tt_metal/distributed/command_list_patch.hpp"
 
 #include <tracy/Tracy.hpp>
 
@@ -1675,11 +1676,8 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
 
     const uint32_t num_banks = mesh_device_->allocator()->get_num_banks(buffer.device_local_config().buffer_type);
     const uint32_t max_command_size = metal_ctx.dispatch_mem_map().max_prefetch_command_size();
-    const uint32_t stall_size = [&] {
-        DeviceCommandCalculator calculator(metal_ctx);
-        calculator.add_dispatch_wait_with_prefetch_stall();
-        return calculator.write_offset_bytes();
-    }();
+    const CommandAlignments alignments = command_alignments(metal_ctx);
+    std::vector<command_list_patch::PatchWrite> writes;
 
     struct BankDestination {
         uint32_t noc_xy = 0;
@@ -1727,49 +1725,13 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
                 bank_destination.base_address + ((page / num_banks) * aligned_page_size) + (offset % page_size)};
         };
 
-        // Writes device_patches[begin, end) as one fetch-queue entry.
-        auto enqueue_patch_batch = [&](size_t begin, size_t end, uint32_t write_bytes, bool append_stall) {
-            const uint32_t cmd_sequence_sizeB = write_bytes + (append_stall ? stall_size : 0);
-            void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
-            HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
-            for (size_t i = begin; i < end; ++i) {
-                const MeshBufferPatch& patch = device_patches[i].get();
-                const auto [noc_xy, address] = dram_destination_of_offset(patch.offset);
-                command_sequence.add_dispatch_write_linear<true, true>(
-                    0, noc_xy, address, patch.data.size() * sizeof(uint32_t), patch.data.data());
-            }
-            if (append_stall) {
-                // The prefetcher reads ahead of the dispatcher, so without this stall a later replay could fetch the
-                // command list before these writes land.
-                command_sequence.add_dispatch_wait_with_prefetch_stall(CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, 0, 0);
-            }
-            cq.publish(cmd_sequence_sizeB);
-        };
-
-        // Pack writes into batches no larger than max_command_size. The last batch also carries the stall.
-        size_t batch_begin = 0;
-        uint32_t batch_bytes = 0;
-        for (size_t i = 0; i < device_patches.size(); ++i) {
-            const uint32_t bytes = [&] {
-                DeviceCommandCalculator calculator(metal_ctx);
-                calculator.add_dispatch_write_linear<true, true>(
-                    device_patches[i].get().data.size() * sizeof(uint32_t));
-                return calculator.write_offset_bytes();
-            }();
-            const bool batch_has_writes = i > batch_begin;
-            const bool write_overflows_batch = [&] {
-                const bool is_last_patch = i == device_patches.size() - 1;
-                const uint32_t required_stall_bytes = is_last_patch ? stall_size : 0;
-                return batch_bytes + bytes + required_stall_bytes > max_command_size;
-            }();
-            if (batch_has_writes && write_overflows_batch) {
-                enqueue_patch_batch(batch_begin, i, batch_bytes, /*append_stall=*/false);
-                batch_begin = i;
-                batch_bytes = 0;
-            }
-            batch_bytes += bytes;
+        writes.clear();
+        for (const auto& patch_ref : device_patches) {
+            const MeshBufferPatch& patch = patch_ref.get();
+            const auto [noc_xy, address] = dram_destination_of_offset(patch.offset);
+            writes.push_back({.noc_xy = noc_xy, .address = address, .words = patch.data});
         }
-        enqueue_patch_batch(batch_begin, device_patches.size(), batch_bytes, /*append_stall=*/true);
+        command_list_patch::write_patch_commands(cq, alignments, max_command_size, writes);
     }
 }
 
