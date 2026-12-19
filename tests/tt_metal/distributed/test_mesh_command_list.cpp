@@ -44,6 +44,11 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include "tt_metal/impl/context/metal_context.hpp"
+#include "tt_metal/impl/dispatch/host_cq.hpp"
+#include "tt_metal/distributed/replay_handover.hpp"
+#include "tt_metal/replay/command_list.hpp"
+#include "tt_metal/replay/device_memory.hpp"
+#include <llrt/tt_cluster.hpp>
 
 namespace tt::tt_metal::experimental::test {
 namespace {
@@ -710,6 +715,124 @@ TEST_F(CommandListTest, SavesAnImageForReplayWithoutTheRuntime) {
             read_image_buffer(*mesh_device_, *binaries->buffer(), binaries->words()->size()),
             std::vector<uint32_t>(binaries->words()->begin(), binaries->words()->end()));
     }
+}
+
+// tt_metal_replay's access to the device, through the runtime's cluster: what HPX does on the X280 cores of a card
+// through their windows into the chip's network.
+class ClusterMemory final : public replay::DeviceMemory {
+public:
+    explicit ClusterMemory(MeshDevice& mesh_device) :
+        cluster_(MetalContext::instance(mesh_device.impl().get_context_id()).get_cluster()),
+        chip_(mesh_device.get_devices().front()->id()) {}
+
+    void write(uint32_t noc_x, uint32_t noc_y, uint64_t address, const void* src, size_t size_B) override {
+        cluster_.write_core(src, static_cast<uint32_t>(size_B), tt_cxy_pair(chip_, noc_x, noc_y), address);
+    }
+
+    void read(uint32_t noc_x, uint32_t noc_y, uint64_t address, void* dst, size_t size_B) override {
+        cluster_.read_core(dst, static_cast<uint32_t>(size_B), tt_cxy_pair(chip_, noc_x, noc_y), address);
+    }
+
+    // Writes to DRAM cores are relaxed; the barriers make them arrive before what follows.
+    void fence() override {
+        cluster_.dram_barrier(chip_);
+        cluster_.l1_barrier(chip_);
+    }
+
+    // A simulator runs only when clocked, as in the runtime's own waits.
+    void yield() override { cluster_.advance_device_execution(chip_); }
+
+private:
+    const tt::Cluster& cluster_;
+    ChipId chip_;
+};
+
+TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
+    // As on the card: a device with the dispatch firmware, and its command queues in DRAM.
+    if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
+        !host_cq(*mesh_device_->get_devices().front(), 0).backing().is_dram_backed()) {
+        GTEST_SKIP() << "Needs a device with dispatch firmware and TT_METAL_DRAM_BACKED_CQ=1";
+    }
+
+    // The loopback of UpdatesTensorArgumentForSubsequentReplays, saved with input A bound.
+    constexpr uint32_t num_pages = 2;
+    const auto tensor_spec = dram_tensor_spec(num_pages);
+    MeshTensor input_a = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor input_b = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    auto workload = make_loopback_workload(*mesh_device_, input_a, output, "replayer");
+    const CmdListTensorArgName input_param{"input"};
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    CommandListBuilder builder(*mesh_device_);
+    builder.set_keep_host_copy(true);
+    builder.add(cq, workload, patchable_input(workload.get_programs().begin()->second, input_param));
+    auto command_list = builder.build(cq);
+    std::ostringstream out;
+    command_list.save(out);
+    const std::string image = out.str();
+    const ttsl::Span<const std::byte> image_bytes(reinterpret_cast<const std::byte*>(image.data()), image.size());
+
+    std::vector<uint32_t> data_a(num_pages * kPageSize / sizeof(uint32_t));
+    std::vector<uint32_t> data_b(data_a.size());
+    for (size_t i = 0; i < data_a.size(); ++i) {
+        data_a[i] = static_cast<uint32_t>(i);
+        data_b[i] = 0x80000000u + static_cast<uint32_t>(i);
+    }
+    const std::vector<uint32_t> zeros(data_a.size(), 0);
+    write_tensor(input_a, data_a);
+    write_tensor(input_b, data_b);
+    write_tensor(output, zeros);
+
+    // The words the list holds for the input, as save() recorded them: the base address, then its field, which input
+    // B shares with input A, having the same TensorSpec.
+    namespace fb = distributed::flatbuffer;
+    const auto* saved = fb::GetCommandListImage(image.data());
+    ASSERT_EQ(saved->args()->size(), 1u);
+    const auto* target = saved->args()->Get(0)->targets()->Get(0);
+    const auto* stream = saved->streams()->Get(target->stream())->words();
+    std::vector<uint32_t> words_b(
+        stream->begin() + target->offset() / sizeof(uint32_t),
+        stream->begin() + target->offset() / sizeof(uint32_t) + target->num_words());
+    ASSERT_EQ(words_b.front(), input_a.mesh_buffer().address());
+    words_b.front() = input_b.mesh_buffer().address();
+
+    ClusterMemory memory(*mesh_device_);
+
+    // The replayer takes over the queue, writes the list into DRAM itself, and replays it: input A to the output. The
+    // runtime takes the queue back, and reads the output through it.
+    {
+        auto handover = replay::hand_over(*mesh_device_, 0);
+        replay::CommandList replayed(image_bytes, handover.device);
+        EXPECT_EQ(replayed.cq_id(), 0u);
+        replayed.write_to_device(memory);
+        replay::CommandQueue replay_cq(memory, handover.cq, handover.cq_state);
+        replayed.replay(replay_cq, handover.workers);
+        replay::take_back(*mesh_device_, 0, replay_cq.state(), handover.workers);
+    }
+    Finish(cq);
+    EXPECT_EQ(read_tensor(output), data_a);
+    write_tensor(output, zeros);
+
+    // Once more, with the input patched to B by the replayer.
+    {
+        auto handover = replay::hand_over(*mesh_device_, 0);
+        replay::CommandList replayed(image_bytes, handover.device);
+        replay::CommandQueue replay_cq(memory, handover.cq, handover.cq_state);
+        // Rejected, changing nothing: a word more than the list holds for the input, and an unknown name.
+        std::vector<uint32_t> too_many = words_b;
+        too_many.push_back(0);
+        EXPECT_THAT(
+            [&] { replayed.update_args(replay_cq, {.tensor_args = {{"input", too_many}}}); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("changed size")));
+        EXPECT_THAT(
+            [&] { replayed.update_args(replay_cq, {.runtime_args = {{"unknown", 1}}}); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("Unknown command-list runtime parameter")));
+        replayed.update_args(replay_cq, {.tensor_args = {{"input", words_b}}});
+        replayed.replay(replay_cq, handover.workers);
+        replay::take_back(*mesh_device_, 0, replay_cq.state(), handover.workers);
+    }
+    Finish(cq);
+    EXPECT_EQ(read_tensor(output), data_b);
 }
 
 TEST_F(CommandListTest, UpdatesTensorBindingsThatCrossPatchWindows) {
