@@ -15,7 +15,7 @@
 
 #include "common/env_lib.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "impl/context/metal_context.hpp"
+#include "tt_metal/impl/dispatch/command_alignments.hpp"
 #include <tt_stl/span.hpp>
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "vector_aligned.hpp"
@@ -25,10 +25,17 @@ namespace tt::tt_metal {
 template <bool hugepage_write = false>
 class DeviceCommand {
 public:
+    // Defined with command_alignments(), in the host runtime only
     explicit DeviceCommand(MetalContext& ctx);
     DeviceCommand(MetalContext& ctx, void* cmd_region, uint32_t cmd_sequence_sizeB);
     template <bool hp_w = hugepage_write, typename std::enable_if_t<!hp_w, int> = 0>
     DeviceCommand(MetalContext& ctx, uint32_t cmd_sequence_sizeB);
+
+    // The same, with the alignments as values, for building commands without a MetalContext
+    explicit DeviceCommand(const CommandAlignments& alignments);
+    DeviceCommand(const CommandAlignments& alignments, void* cmd_region, uint32_t cmd_sequence_sizeB);
+    template <bool hp_w = hugepage_write, typename std::enable_if_t<!hp_w, int> = 0>
+    DeviceCommand(const CommandAlignments& alignments, uint32_t cmd_sequence_sizeB);
 
     DeviceCommand& operator=(const DeviceCommand& other);
     DeviceCommand& operator=(DeviceCommand&& other) noexcept;
@@ -305,12 +312,9 @@ private:
         }
     }
 
-    void init_from_context(MetalContext& ctx);
-
     uint32_t cmd_sequence_sizeB = 0;
     void* cmd_region = nullptr;
     uint32_t cmd_write_offsetB = 0;
-    MetalContext* ctx_ = nullptr;
     uint32_t pcie_alignment = 0;
     uint32_t l1_alignment = 0;
 

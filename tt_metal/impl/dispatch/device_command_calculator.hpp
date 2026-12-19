@@ -11,6 +11,7 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include "tt_metal/impl/dispatch/command_alignments.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 
 namespace tt::tt_metal {
@@ -19,7 +20,9 @@ class MetalContext;
 
 class DeviceCommandCalculator {
 public:
-    explicit DeviceCommandCalculator(MetalContext& ctx);
+    explicit DeviceCommandCalculator(MetalContext& ctx) : DeviceCommandCalculator(command_alignments(ctx)) {}
+    explicit DeviceCommandCalculator(const CommandAlignments& alignments) :
+        pcie_alignment(alignments.pcie), l1_alignment(alignments.l1) {}
 
     uint32_t write_offset_bytes() const { return this->cmd_write_offsetB; }
 

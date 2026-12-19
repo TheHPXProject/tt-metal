@@ -19,21 +19,16 @@
 namespace tt::tt_metal {
 
 template <bool hugepage_write>
-void DeviceCommand<hugepage_write>::init_from_context(MetalContext& ctx) {
-    this->ctx_ = &ctx;
-    this->pcie_alignment = ctx.hal().get_alignment(HalMemType::HOST);
-    this->l1_alignment = ctx.hal().get_alignment(HalMemType::L1);
-}
+DeviceCommand<hugepage_write>::DeviceCommand(const CommandAlignments& alignments) :
+    pcie_alignment(alignments.pcie), l1_alignment(alignments.l1) {}
 
 template <bool hugepage_write>
-DeviceCommand<hugepage_write>::DeviceCommand(MetalContext& ctx) {
-    this->init_from_context(ctx);
-}
-
-template <bool hugepage_write>
-DeviceCommand<hugepage_write>::DeviceCommand(MetalContext& ctx, void* cmd_region, uint32_t cmd_sequence_sizeB) :
-    cmd_sequence_sizeB(cmd_sequence_sizeB), cmd_region(cmd_region) {
-    this->init_from_context(ctx);
+DeviceCommand<hugepage_write>::DeviceCommand(
+    const CommandAlignments& alignments, void* cmd_region, uint32_t cmd_sequence_sizeB) :
+    cmd_sequence_sizeB(cmd_sequence_sizeB),
+    cmd_region(cmd_region),
+    pcie_alignment(alignments.pcie),
+    l1_alignment(alignments.l1) {
     TT_FATAL(
         cmd_sequence_sizeB % sizeof(uint32_t) == 0,
         "Command sequence size B={} is not {}-byte aligned",
@@ -43,9 +38,8 @@ DeviceCommand<hugepage_write>::DeviceCommand(MetalContext& ctx, void* cmd_region
 
 template <bool hugepage_write>
 template <bool hp_w, typename std::enable_if_t<!hp_w, int>>
-DeviceCommand<hugepage_write>::DeviceCommand(MetalContext& ctx, uint32_t cmd_sequence_sizeB) :
-    cmd_sequence_sizeB(cmd_sequence_sizeB) {
-    this->init_from_context(ctx);
+DeviceCommand<hugepage_write>::DeviceCommand(const CommandAlignments& alignments, uint32_t cmd_sequence_sizeB) :
+    cmd_sequence_sizeB(cmd_sequence_sizeB), pcie_alignment(alignments.pcie), l1_alignment(alignments.l1) {
     TT_FATAL(
         cmd_sequence_sizeB % sizeof(uint32_t) == 0,
         "Command sequence size B={} is not {}-byte aligned",
@@ -62,7 +56,6 @@ DeviceCommand<hugepage_write>& DeviceCommand<hugepage_write>::operator=(const De
     }
     this->cmd_sequence_sizeB = other.cmd_sequence_sizeB;
     this->cmd_write_offsetB = other.cmd_write_offsetB;
-    this->ctx_ = other.ctx_;
     this->pcie_alignment = other.pcie_alignment;
     this->l1_alignment = other.l1_alignment;
     this->cmd_region_vector = other.cmd_region_vector;
@@ -74,7 +67,6 @@ template <bool hugepage_write>
 DeviceCommand<hugepage_write>& DeviceCommand<hugepage_write>::operator=(DeviceCommand&& other) noexcept {
     this->cmd_sequence_sizeB = other.cmd_sequence_sizeB;
     this->cmd_write_offsetB = other.cmd_write_offsetB;
-    this->ctx_ = other.ctx_;
     this->pcie_alignment = other.pcie_alignment;
     this->l1_alignment = other.l1_alignment;
     this->cmd_region_vector = std::move(other.cmd_region_vector);
@@ -91,7 +83,6 @@ template <bool hugepage_write>
 DeviceCommand<hugepage_write>::DeviceCommand(const DeviceCommand& other) :
     cmd_sequence_sizeB(other.cmd_sequence_sizeB),
     cmd_write_offsetB(other.cmd_write_offsetB),
-    ctx_(other.ctx_),
     pcie_alignment(other.pcie_alignment),
     l1_alignment(other.l1_alignment),
     cmd_region_vector(other.cmd_region_vector) {
@@ -102,7 +93,6 @@ template <bool hugepage_write>
 DeviceCommand<hugepage_write>::DeviceCommand(DeviceCommand&& other) noexcept :
     cmd_sequence_sizeB(other.cmd_sequence_sizeB),
     cmd_write_offsetB(other.cmd_write_offsetB),
-    ctx_(other.ctx_),
     pcie_alignment(other.pcie_alignment),
     l1_alignment(other.l1_alignment),
     cmd_region_vector(std::move(other.cmd_region_vector)) {
@@ -1327,7 +1317,7 @@ uint32_t DeviceCommand<hugepage_write>::random_padding_value() {
 template class DeviceCommand<true>;
 template class DeviceCommand<false>;
 
-template DeviceCommand<false>::DeviceCommand(MetalContext&, uint32_t);
+template DeviceCommand<false>::DeviceCommand(const CommandAlignments&, uint32_t);
 
 template void DeviceCommand<true>::add_dispatch_write_packed<CQDispatchWritePackedUnicastSubCmd>(uint8_t, uint16_t, uint32_t, uint16_t, uint32_t, const std::vector<CQDispatchWritePackedUnicastSubCmd>&, const std::vector<std::pair<const void*, uint32_t>>&, uint32_t, const uint32_t, const bool, uint32_t);
 template void DeviceCommand<true>::add_dispatch_write_packed<CQDispatchWritePackedMulticastSubCmd>(uint8_t, uint16_t, uint32_t, uint16_t, uint32_t, const std::vector<CQDispatchWritePackedMulticastSubCmd>&, const std::vector<std::pair<const void*, uint32_t>>&, uint32_t, const uint32_t, const bool, uint32_t);
