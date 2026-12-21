@@ -875,6 +875,8 @@ struct MatmulShape {
     uint32_t Nt = 2;
     uint32_t columns = 2;
     uint32_t rows = 2;
+    // How often the list has the program: a replay runs one after the other
+    uint32_t programs = 1;
 };
 
 // TT-NN's matrix product on many cores, C = A * B, with its own kernels: the program of MatmulMultiCoreProgramFactory
@@ -1078,6 +1080,10 @@ public:
         CommandListBuilder builder(mesh_device);
         builder.set_keep_host_copy(true);
         const CmdListTensorArgName input{"input"};
+        // The last one has the parameter, and writes the output after all others.
+        for (uint32_t i = 1; i < shape.programs; ++i) {
+            builder.add(cq, *workload_);
+        }
         builder.add(
             cq,
             *workload_,
@@ -1394,7 +1400,8 @@ TEST_F(CommandListTest, ReplaysASavedListInAnotherProcess) {
     EXPECT_EQ(read_tensor(loopback.output), loopback.data_b);
 }
 
-// The same with a matrix product. TT_METAL_REPLAY_MATMUL=Mt,Kt,Nt,columns,rows sets its size in tiles and its cores.
+// The same with a matrix product. TT_METAL_REPLAY_MATMUL=Mt,Kt,Nt,columns,rows sets its size in tiles and its cores,
+// TT_METAL_REPLAY_PROGRAMS how often the list has it.
 TEST_F(CommandListTest, ReplaysAMatrixProductInAnotherProcess) {
     if (const std::string reason = no_replay_in_another_process(*mesh_device_); !reason.empty()) {
         GTEST_SKIP() << reason;
@@ -1405,6 +1412,9 @@ TEST_F(CommandListTest, ReplaysAMatrixProductInAnotherProcess) {
         char comma = 0;
         in >> shape.Mt >> comma >> shape.Kt >> comma >> shape.Nt >> comma >> shape.columns >> comma >> shape.rows;
         ASSERT_TRUE(in) << "TT_METAL_REPLAY_MATMUL needs Mt,Kt,Nt,columns,rows, not " << sizes;
+    }
+    if (const char* programs = std::getenv("TT_METAL_REPLAY_PROGRAMS")) {
+        shape.programs = static_cast<uint32_t>(std::stoul(programs));
     }
     const CoreCoord grid = mesh_device_->compute_with_storage_grid_size();
     ASSERT_TRUE(shape.columns <= grid.x && shape.rows <= grid.y) << "The device has " << grid.x << " x " << grid.y;
