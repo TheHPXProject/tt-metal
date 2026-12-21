@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: © 2026 TheHPXProject
+#
+# SPDX-License-Identifier: Apache-2.0
+
+@PACKAGE_INIT@
+
+set(tt_metal_llk_INCLUDE_DIRS
+    @LLK_INCLUDE_DIRS@
+)
+set(tt_metal_llk_SFPI_VERSION @SFPI_VERSION@)
+
+if(NOT TARGET TT::Metalium::Llk)
+    add_library(TT::Metalium::Llk INTERFACE IMPORTED)
+    set_target_properties(TT::Metalium::Llk PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${tt_metal_llk_INCLUDE_DIRS}")
+endif()
