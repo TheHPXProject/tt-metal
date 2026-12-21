@@ -6,7 +6,9 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -38,6 +40,8 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -794,6 +798,21 @@ private:
     size_t num_writes_ = 0;
 };
 
+// The words a saved list holds for its one parameter, a tensor bound to `bound` when it was saved, for binding `other`
+// instead: the base address, then its field, which both share, having the same TensorSpec.
+std::vector<uint32_t> words_for_tensor(const std::string& image, const MeshTensor& bound, const MeshTensor& other) {
+    namespace fb = distributed::flatbuffer;
+    const auto* saved = fb::GetCommandListImage(image.data());
+    TT_FATAL(saved->args()->size() == 1, "The list has one parameter, the input");
+    const auto* target = saved->args()->Get(0)->targets()->Get(0);
+    const auto* stream = saved->streams()->Get(target->stream())->words();
+    const auto first = stream->begin() + target->offset() / sizeof(uint32_t);
+    std::vector<uint32_t> words(first, first + target->num_words());
+    TT_FATAL(words.front() == bound.mesh_buffer().address(), "The list was saved with another input");
+    words.front() = other.mesh_buffer().address();
+    return words;
+}
+
 // A command list to replay without the runtime: the loopback of UpdatesTensorArgumentForSubsequentReplays, which copies
 // its input to the output, saved with input A bound. Input B is to be patched in.
 class SavedLoopback {
@@ -826,18 +845,7 @@ public:
         write_tensor(input_b, data_b);
         write_tensor(output, zeros);
 
-        // The words the list holds for the input, as save() recorded them: the base address, then its field, which
-        // input B shares with input A, having the same TensorSpec.
-        namespace fb = distributed::flatbuffer;
-        const auto* saved = fb::GetCommandListImage(image.data());
-        TT_FATAL(saved->args()->size() == 1, "The list has one parameter, the input");
-        const auto* target = saved->args()->Get(0)->targets()->Get(0);
-        const auto* stream = saved->streams()->Get(target->stream())->words();
-        words_b.assign(
-            stream->begin() + target->offset() / sizeof(uint32_t),
-            stream->begin() + target->offset() / sizeof(uint32_t) + target->num_words());
-        TT_FATAL(words_b.front() == input_a.mesh_buffer().address(), "The list was saved with input A");
-        words_b.front() = input_b.mesh_buffer().address();
+        words_b = words_for_tensor(image, input_a, input_b);
     }
 
     ttsl::Span<const std::byte> image_bytes() const {
@@ -857,6 +865,294 @@ public:
 
 private:
     MeshWorkload workload_;
+    std::optional<CommandList> command_list_;  // keeps its buffers on the device
+};
+
+// The size of a matrix product, in tiles of 32 x 32, and the grid of cores that calculates it.
+struct MatmulShape {
+    uint32_t Mt = 2;
+    uint32_t Kt = 3;
+    uint32_t Nt = 2;
+    uint32_t columns = 2;
+    uint32_t rows = 2;
+};
+
+// TT-NN's matrix product on many cores, C = A * B, with its own kernels: the program of MatmulMultiCoreProgramFactory
+// (ttnn/cpp/ttnn/operations/matmul/device/factory) for interleaved bfloat16 tensors without batches. Every core reads
+// the tiles of A and B for its share of the output tiles from DRAM.
+struct MatmulProgram {
+    m2::ProgramSpec spec;
+    m2::ProgramRunArgs run_args;
+};
+
+MatmulProgram make_matmul(
+    const MatmulShape& shape, const MeshTensor& in0, const MeshTensor& in1, const MeshTensor& output) {
+    const std::string kernels = "ttnn/cpp/ttnn/operations/matmul/device/kernels/";
+    const m2::TensorParamName in0_param{"in0"};
+    const m2::TensorParamName in1_param{"in1"};
+    const m2::TensorParamName output_param{"output"};
+
+    std::vector<DataflowBufferSpec> dfbs;
+    for (const char* name : {"in0", "in1", "out"}) {
+        auto dfb = MakeMinimalDFB(name, tt::tile_size(DataFormat::Float16_b), /*num_entries=*/2);
+        dfb.data_format_metadata = DataFormat::Float16_b;
+        dfbs.push_back(dfb);
+    }
+
+    auto reader = m2::test_helpers::MakeMinimalReaderDMKernel("reader");
+    reader.source = kernels + "dataflow/reader_bmm_8bank_output_tiles_partitioned_metal2.cpp";
+    reader.dfb_bindings = {
+        m2::ProducerOf(m2::DFBSpecName{"in0"}, "in0"), m2::ProducerOf(m2::DFBSpecName{"in1"}, "in1")};
+    BindTensorParameterToKernel(reader, "in0", "in0");
+    BindTensorParameterToKernel(reader, "in1", "in1");
+    reader.compile_time_args = {{"in0_last_ktile_w", 0u}, {"in0_last_ktile_h", 0u}};
+    reader.runtime_arg_schema = {
+        .runtime_arg_names = {"output_tile_start_id", "num_output_tiles"},
+        .common_runtime_arg_names = {"Mt", "Kt", "Nt", "MtKt", "KtNt", "batch", "bcast_B", "MtNt"}};
+
+    auto writer = m2::test_helpers::MakeMinimalWriterDMKernel("writer");
+    writer.source = kernels + "dataflow/writer_unary_interleaved_start_id.cpp";
+    writer.dfb_bindings = {m2::ConsumerOf(m2::DFBSpecName{"out"}, "out")};
+    BindTensorParameterToKernel(writer, "output", "output");
+    writer.runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}};
+
+    // A core's share is one row of output tiles to the compute kernel, which has no idea where they are in C.
+    auto make_compute = [&](const std::string& name, uint32_t num_output_tiles) {
+        auto compute = m2::test_helpers::MakeMinimalGen1ComputeKernel(name);
+        compute.source = kernels + "compute/bmm_metal2.cpp";
+        compute.compiler_options.opt_level = KernelBuildOptLevel::O3;
+        compute.dfb_bindings = {
+            m2::ConsumerOf(m2::DFBSpecName{"in0"}, "in0"),
+            m2::ConsumerOf(m2::DFBSpecName{"in1"}, "in1"),
+            m2::ProducerOf(m2::DFBSpecName{"out"}, "out")};
+        compute.compile_time_args = {{"batch", 1u}, {"Mt", 1u}, {"Kt", shape.Kt}, {"Nt", num_output_tiles}};
+        return compute;
+    };
+
+    const uint32_t num_tiles = shape.Mt * shape.Nt;
+    const CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(shape.columns - 1, shape.rows - 1)));
+    const auto [num_cores, all_cores, group_1, group_2, tiles_1, tiles_2] = split_work_to_cores(grid, num_tiles);
+
+    std::vector<m2::KernelSpec> kernel_specs{reader, writer, make_compute("compute_1", tiles_1)};
+    std::vector<m2::WorkUnitSpec> work_units{
+        MakeMinimalWorkUnit("group_1", group_1, {"reader", "writer", "compute_1"})};
+    if (!group_2.ranges().empty()) {
+        kernel_specs.push_back(make_compute("compute_2", tiles_2));
+        work_units.push_back(MakeMinimalWorkUnit("group_2", group_2, {"reader", "writer", "compute_2"}));
+    }
+
+    m2::KernelRunArgs reader_args{.kernel = m2::KernelSpecName{"reader"}};
+    reader_args.common_runtime_arg_values = {
+        {"Mt", shape.Mt},
+        {"Kt", shape.Kt},
+        {"Nt", shape.Nt},
+        {"MtKt", shape.Mt * shape.Kt},
+        {"KtNt", shape.Kt * shape.Nt},
+        {"batch", 1u},
+        {"bcast_B", 0u},
+        {"MtNt", num_tiles}};
+    m2::KernelRunArgs writer_args{.kernel = m2::KernelSpecName{"writer"}};
+    uint32_t start = 0;
+    for (const CoreCoord& core : corerange_to_cores(all_cores, num_cores, /*row_wise=*/false)) {
+        const uint32_t tiles = group_1.contains(core) ? tiles_1 : tiles_2;
+        AddRuntimeArgsForNode(
+            reader_args.runtime_arg_values, core, {{"output_tile_start_id", start}, {"num_output_tiles", tiles}});
+        AddRuntimeArgsForNode(writer_args.runtime_arg_values, core, {{"num_pages", tiles}, {"start_id", start}});
+        start += tiles;
+    }
+
+    MatmulProgram result;
+    result.spec = m2::ProgramSpec{
+        .name = "matmul_multi_core",
+        .kernels = {kernel_specs.begin(), kernel_specs.end()},
+        .dataflow_buffers = {dfbs.begin(), dfbs.end()},
+        .tensor_parameters =
+            {m2::TensorParameter{.unique_id = in0_param, .spec = in0.tensor_spec()},
+             m2::TensorParameter{.unique_id = in1_param, .spec = in1.tensor_spec()},
+             m2::TensorParameter{.unique_id = output_param, .spec = output.tensor_spec()}},
+        .work_units = {work_units.begin(), work_units.end()}};
+    result.run_args.kernel_run_args = {reader_args, writer_args};
+    result.run_args.tensor_args = {
+        {in0_param, m2::ProgramRunArgs::TensorArgument{in0}},
+        {in1_param, m2::ProgramRunArgs::TensorArgument{in1}},
+        {output_param, m2::ProgramRunArgs::TensorArgument{output}}};
+    return result;
+}
+
+// A matrix of whole tiles, row by row, and as the device holds it: tiles row by row, each of four faces of 16 x 16,
+// in bfloat16.
+struct Matrix {
+    Matrix(uint32_t rows_t, uint32_t cols_t) : rows(rows_t * 32), cols(cols_t * 32), values(size_t{rows} * cols) {}
+
+    // Eighths between -2 and 2, which bfloat16 holds exactly
+    void fill(uint32_t seed) {
+        for (float& value : values) {
+            seed = seed * 1664525u + 1013904223u;
+            value = (static_cast<float>((seed >> 16) % 33) - 16.0f) / 8.0f;
+        }
+    }
+
+    // Where the device keeps element (r, c), counted in elements
+    size_t device_index(uint32_t r, uint32_t c) const {
+        const size_t tile = size_t{r / 32} * (cols / 32) + c / 32;
+        const uint32_t face = (r % 32) / 16 * 2 + (c % 32) / 16;
+        return tile * 1024 + face * 256 + (r % 16) * 16 + c % 16;
+    }
+
+    std::vector<uint32_t> to_device() const {
+        std::vector<uint32_t> words(values.size() / 2, 0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                const uint32_t bits = std::bit_cast<uint32_t>(values[size_t{r} * cols + c]) >> 16;
+                const size_t index = device_index(r, c);
+                words[index / 2] |= bits << (index % 2 * 16);
+            }
+        }
+        return words;
+    }
+
+    void from_device(const std::vector<uint32_t>& words) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                const size_t index = device_index(r, c);
+                values[size_t{r} * cols + c] =
+                    std::bit_cast<float>((words[index / 2] >> (index % 2 * 16) & 0xFFFFu) << 16);
+            }
+        }
+    }
+
+    uint32_t rows;
+    uint32_t cols;
+    std::vector<float> values;
+};
+
+// How far words, a product read from the device, is from a * b: the norm of the difference relative to that of a * b.
+double error_of_product(const std::vector<uint32_t>& words, const Matrix& a, const Matrix& b) {
+    Matrix product(a.rows / 32, b.cols / 32);
+    for (uint32_t r = 0; r < a.rows; ++r) {
+        for (uint32_t k = 0; k < a.cols; ++k) {
+            const float factor = a.values[size_t{r} * a.cols + k];
+            for (uint32_t c = 0; c < b.cols; ++c) {
+                product.values[size_t{r} * b.cols + c] += factor * b.values[size_t{k} * b.cols + c];
+            }
+        }
+    }
+    Matrix result(a.rows / 32, b.cols / 32);
+    result.from_device(words);
+    double difference = 0;
+    double norm = 0;
+    for (size_t i = 0; i < product.values.size(); ++i) {
+        const double d = double{result.values[i]} - product.values[i];
+        difference += d * d;
+        norm += double{product.values[i]} * product.values[i];
+    }
+    return std::sqrt(difference / norm);
+}
+
+// A matrix product to replay without the runtime: C = A * B, saved with input A bound to a first matrix; a second one
+// is to be patched in. The runtime's own replays give the expected outputs, to the bit.
+class SavedMatmul {
+public:
+    SavedMatmul(MeshDevice& mesh_device, const MatmulShape& shape) :
+        input_a(MeshTensor::allocate_on_device(mesh_device, tile_spec(shape.Mt, shape.Kt))),
+        input_b(MeshTensor::allocate_on_device(mesh_device, tile_spec(shape.Mt, shape.Kt))),
+        weights(MeshTensor::allocate_on_device(mesh_device, tile_spec(shape.Kt, shape.Nt))),
+        output(MeshTensor::allocate_on_device(mesh_device, tile_spec(shape.Mt, shape.Nt))),
+        zeros(size_t{shape.Mt} * shape.Nt * 512, 0) {
+        Matrix a(shape.Mt, shape.Kt);
+        Matrix b(shape.Mt, shape.Kt);
+        Matrix w(shape.Kt, shape.Nt);
+        a.fill(1);
+        b.fill(2);
+        w.fill(3);
+        write_tensor(input_a, a.to_device());
+        write_tensor(input_b, b.to_device());
+        write_tensor(weights, w.to_device());
+
+        auto matmul = make_matmul(shape, input_a, weights, output);
+        workload_.emplace(mesh_device, matmul.spec);
+        const auto& program = workload_->get_programs().begin()->second;
+        workload_->get_programs().begin()->second.set_program_run_args(matmul.run_args);
+
+        auto& cq = mesh_device.mesh_command_queue(0);
+        CommandListBuilder builder(mesh_device);
+        builder.set_keep_host_copy(true);
+        const CmdListTensorArgName input{"input"};
+        builder.add(
+            cq,
+            *workload_,
+            CmdListParameters{
+                .tensor_parameters = {
+                    {input,
+                     std::vector<CmdListTensorArgInfo>{
+                         {.program = std::cref(program), .param_name = m2::TensorParamName{"in0"}}}}}});
+        command_list_.emplace(builder.build(cq));
+        std::ostringstream out;
+        command_list_->save(out);
+        image = out.str();
+        words_b = words_for_tensor(image, input_a, input_b);
+
+        // What the runtime calculates, with each input
+        auto run = [&](const MeshTensor& tensor) {
+            command_list_->update_args(
+                CmdListArgPatch{.tensor_args = {{input, m2::ProgramRunArgs::TensorArgument{tensor}}}},
+                /*blocking=*/true);
+            write_tensor(output, zeros);
+            EnqueueCommandList(cq, *command_list_, /*blocking=*/true);
+            return read_tensor(output);
+        };
+        expected_b = run(input_b);
+        expected_a = run(input_a);
+        const double error_a = error_of_product(expected_a, a, w);
+        const double error_b = error_of_product(expected_b, b, w);
+        std::cout << "matrix product of " << shape.Mt << " x " << shape.Kt << " by " << shape.Kt << " x " << shape.Nt
+                  << " tiles on " << shape.columns << " x " << shape.rows << " cores, relative error " << error_a
+                  << ", " << error_b << std::endl;
+        // Accumulated in bfloat16
+        EXPECT_LT(error_a, 0.05);
+        EXPECT_LT(error_b, 0.05);
+        EXPECT_NE(expected_a, expected_b);
+        write_tensor(output, zeros);
+    }
+
+    // The runtime's replays, for comparison: one at a time, and all queued at once. In microseconds per replay.
+    std::pair<double, double> time_runtime(MeshDevice& mesh_device, int count) {
+        auto& cq = mesh_device.mesh_command_queue(0);
+        auto time = [&](bool blocking) {
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < count; ++i) {
+                EnqueueCommandList(cq, *command_list_, blocking);
+            }
+            Finish(cq);
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / count;
+        };
+        const double single = time(true);
+        const double queued = time(false);
+        write_tensor(output, zeros);
+        return {single, queued};
+    }
+
+    MeshTensor input_a;
+    MeshTensor input_b;
+    MeshTensor weights;
+    MeshTensor output;
+    std::vector<uint32_t> zeros;
+    std::vector<uint32_t> expected_a;
+    std::vector<uint32_t> expected_b;
+    std::string image;              // the file of CommandList::save()
+    std::vector<uint32_t> words_b;  // what to patch the parameter "input" with, for input B
+
+private:
+    static TensorSpec tile_spec(uint32_t rows_t, uint32_t cols_t) {
+        return TensorSpec(
+            Shape{rows_t * 32, cols_t * 32},
+            TensorLayout(
+                DataType::BFLOAT16,
+                PageConfig(Layout::TILE),
+                MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+    }
+
+    std::optional<MeshWorkload> workload_;
     std::optional<CommandList> command_list_;  // keeps its buffers on the device
 };
 
@@ -937,6 +1233,54 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
     EXPECT_EQ(read_tensor(loopback.output), loopback.data_b);
 }
 
+TEST_F(CommandListTest, ReplaysAMatrixProductWithoutTheRuntime) {
+    if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
+        !host_cq(*mesh_device_->get_devices().front(), 0).backing().is_dram_backed()) {
+        GTEST_SKIP() << "Needs a device with dispatch firmware and TT_METAL_DRAM_BACKED_CQ=1";
+    }
+
+    SavedMatmul matmul(*mesh_device_, MatmulShape{});
+    ClusterMemory memory(*mesh_device_);
+    auto handover = replay::hand_over(*mesh_device_, 0);
+    replay::CommandList replayed(
+        {reinterpret_cast<const std::byte*>(matmul.image.data()), matmul.image.size()}, handover.device);
+    replayed.write_to_device(memory);
+    replay::CommandQueue cq(memory, handover.cq, handover.cq_state);
+
+    // Several replays in a row, each waited for: the output is there when the marker is, without the runtime.
+    uint32_t last = 0;
+    for (int i = 0; i < 4; ++i) {
+        const bool patched = i % 2 == 1;
+        write_tensor(matmul.output, matmul.zeros);
+        replayed.update_args(
+            cq,
+            {.tensor_args = {
+                 {"input",
+                  patched ? matmul.words_b : words_for_tensor(matmul.image, matmul.input_a, matmul.input_a)}}});
+        replayed.replay(cq, handover.workers);
+        const uint32_t marker = cq.record_marker(handover.device, handover.workers);
+        if (i != 0) {
+            EXPECT_EQ(marker, last + 1);
+        }
+        last = marker;
+        cq.wait_for_marker(marker);
+        EXPECT_EQ(read_tensor(matmul.output), patched ? matmul.expected_b : matmul.expected_a) << "replay " << i;
+    }
+
+    // And without waiting between them: more than the prefetcher's queue has entries for would only make it wait.
+    for (int i = 0; i < 10; ++i) {
+        replayed.replay(cq, handover.workers);
+    }
+    const uint32_t marker = cq.record_marker(handover.device, handover.workers);
+    cq.wait_for_marker(marker);
+    EXPECT_TRUE(cq.marker_reached(last));
+    EXPECT_FALSE(cq.marker_reached(marker + 1));
+    EXPECT_EQ(read_tensor(matmul.output), matmul.expected_b);
+
+    replay::take_back(*mesh_device_, 0, cq.state(), handover.workers);
+    Finish(mesh_device_->mesh_command_queue(0));
+}
+
 std::string read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     TT_FATAL(in.good(), "Can't open {}", path.string());
@@ -977,6 +1321,7 @@ void replay_from_files(const std::filesystem::path& dir, replay::DeviceMemory& m
     replay::CommandQueue cq(memory, handover.cq, handover.cq_state);
     replayed.update_args(cq, {.tensor_args = {{"input", words}}});
     replayed.replay(cq, handover.workers);
+    cq.wait_for_marker(cq.record_marker(handover.device, handover.workers));
 
     handover.cq_state = cq.state();
     std::ostringstream out;
@@ -986,38 +1331,31 @@ void replay_from_files(const std::filesystem::path& dir, replay::DeviceMemory& m
 
 // The host's half of a replay on the card. This process keeps the device open, and leaves in TT_METAL_REPLAY_DIR what
 // a replayer on one of the card's L2CPUs needs: the list, the words for input B and, last, the handover. It then waits
-// for handover-after.bin, takes the queue back, and compares the output. With TT_METAL_REPLAY_HERE=1 it replays the
-// files itself, to try all but the card's half in a simulator, whose device no other process can reach.
-TEST_F(CommandListTest, ReplaysASavedListInAnotherProcess) {
-    const char* dir_name = std::getenv("TT_METAL_REPLAY_DIR");
-    if (dir_name == nullptr) {
-        GTEST_SKIP() << "Needs TT_METAL_REPLAY_DIR, a directory to exchange files with the replayer";
-    }
-    if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
-        !host_cq(*mesh_device_->get_devices().front(), 0).backing().is_dram_backed()) {
-        GTEST_SKIP() << "Needs a device with dispatch firmware and TT_METAL_DRAM_BACKED_CQ=1";
-    }
-
-    const std::filesystem::path dir(dir_name);
+// for handover-after.bin, and takes the queue back. With TT_METAL_REPLAY_HERE=1 it replays the files itself, to try all
+// but the card's half in a simulator, whose device no other process can reach.
+void let_another_process_replay(
+    MeshDevice& mesh_device,
+    const std::filesystem::path& dir,
+    const std::string& image,
+    const std::vector<uint32_t>& input) {
     const std::filesystem::path after = dir / "handover-after.bin";
     std::filesystem::create_directories(dir);
     // of an earlier run: its queue is gone
     std::filesystem::remove(after);
 
-    SavedLoopback loopback(*mesh_device_);
     std::ostringstream words;
-    for (uint32_t word : loopback.words_b) {
+    for (uint32_t word : input) {
         words << std::hex << word << '\n';
     }
     std::ostringstream handover;
-    replay::save_handover(replay::hand_over(*mesh_device_, 0), handover);
-    write_file(dir / "command_list.bin", loopback.image);
+    replay::save_handover(replay::hand_over(mesh_device, 0), handover);
+    write_file(dir / "command_list.bin", image);
     write_file(dir / "input_b.txt", words.str());
     write_file(dir / "handover.bin", handover.str());
 
     // From here to take_back() the queue belongs to the replayer: nothing of the runtime may use it.
     if (std::getenv("TT_METAL_REPLAY_HERE") != nullptr) {
-        ClusterMemory memory(*mesh_device_);
+        ClusterMemory memory(mesh_device);
         replay_from_files(dir, memory);
     } else {
         std::cout << "Waiting for " << after.string() << std::endl;
@@ -1030,9 +1368,56 @@ TEST_F(CommandListTest, ReplaysASavedListInAnotherProcess) {
     }
 
     const auto left = replay::load_handover(bytes_of(read_file(after)));
-    replay::take_back(*mesh_device_, 0, left.cq_state, left.workers);
-    Finish(mesh_device_->mesh_command_queue(0));
+    replay::take_back(mesh_device, 0, left.cq_state, left.workers);
+    Finish(mesh_device.mesh_command_queue(0));
+}
+
+// Why let_another_process_replay() can't run here, or an empty string
+std::string no_replay_in_another_process(MeshDevice& mesh_device) {
+    if (std::getenv("TT_METAL_REPLAY_DIR") == nullptr) {
+        return "Needs TT_METAL_REPLAY_DIR, a directory to exchange files with the replayer";
+    }
+    if (!MetalContext::instance(mesh_device.impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
+        !host_cq(*mesh_device.get_devices().front(), 0).backing().is_dram_backed()) {
+        return "Needs a device with dispatch firmware and TT_METAL_DRAM_BACKED_CQ=1";
+    }
+    return {};
+}
+
+TEST_F(CommandListTest, ReplaysASavedListInAnotherProcess) {
+    if (const std::string reason = no_replay_in_another_process(*mesh_device_); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    SavedLoopback loopback(*mesh_device_);
+    ASSERT_NO_FATAL_FAILURE(let_another_process_replay(
+        *mesh_device_, std::getenv("TT_METAL_REPLAY_DIR"), loopback.image, loopback.words_b));
     EXPECT_EQ(read_tensor(loopback.output), loopback.data_b);
+}
+
+// The same with a matrix product. TT_METAL_REPLAY_MATMUL=Mt,Kt,Nt,columns,rows sets its size in tiles and its cores.
+TEST_F(CommandListTest, ReplaysAMatrixProductInAnotherProcess) {
+    if (const std::string reason = no_replay_in_another_process(*mesh_device_); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    MatmulShape shape;
+    if (const char* sizes = std::getenv("TT_METAL_REPLAY_MATMUL")) {
+        std::istringstream in(sizes);
+        char comma = 0;
+        in >> shape.Mt >> comma >> shape.Kt >> comma >> shape.Nt >> comma >> shape.columns >> comma >> shape.rows;
+        ASSERT_TRUE(in) << "TT_METAL_REPLAY_MATMUL needs Mt,Kt,Nt,columns,rows, not " << sizes;
+    }
+    const CoreCoord grid = mesh_device_->compute_with_storage_grid_size();
+    ASSERT_TRUE(shape.columns <= grid.x && shape.rows <= grid.y) << "The device has " << grid.x << " x " << grid.y;
+
+    SavedMatmul matmul(*mesh_device_, shape);
+    if (std::getenv("TT_METAL_REPLAY_HERE") == nullptr) {
+        const auto [single, queued] = matmul.time_runtime(*mesh_device_, 100);
+        std::cout << "replayed by the runtime: " << single << " us each, waiting for each; " << queued
+                  << " us each, queued at once" << std::endl;
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        let_another_process_replay(*mesh_device_, std::getenv("TT_METAL_REPLAY_DIR"), matmul.image, matmul.words_b));
+    EXPECT_EQ(read_tensor(matmul.output), matmul.expected_b);
 }
 
 TEST_F(CommandListTest, UpdatesTensorBindingsThatCrossPatchWindows) {

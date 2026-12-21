@@ -70,6 +70,16 @@ Handover hand_over(distributed::MeshDevice& mesh_device, uint8_t cq_id) {
     // The queue, as DramCqBacking lays it out: in the bank CqBacking::kDramBankId, which is dram_banks[0].
     const auto fetch_queue = backing.fetch_queue(cq_id);
     const DramBank& cq_bank = handover.device.dram_banks.at(CqBacking::kDramBankId);
+    // Every host address type has a slot of the host's alignment, of which ISSUE_Q_WR uses one word. The second half of
+    // that slot holds the replayer's marker.
+    const uint32_t issue_q_wr_addr = mem_map.get_host_command_queue_addr(CommandQueueHostAddrType::ISSUE_Q_WR);
+    const uint32_t slot_size =
+        issue_q_wr_addr - mem_map.get_host_command_queue_addr(CommandQueueHostAddrType::ISSUE_Q_RD);
+    const uint32_t marker_addr = issue_q_wr_addr + slot_size / 2;
+    TT_FATAL(
+        slot_size / 2 >= sizeof(uint32_t) && marker_addr % hal.get_write_alignment(HalMemType::DRAM) == 0,
+        "No room for a marker the dispatcher can write, in a slot of {} B",
+        slot_size);
     handover.cq = CommandQueueSettings{
         .cq_id = cq_id,
         .dram_noc_x = cq_bank.noc_x,
@@ -78,11 +88,12 @@ Handover hand_over(distributed::MeshDevice& mesh_device, uint8_t cq_id) {
         .cq_start = mem_map.get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED),
         .dram_base = static_cast<uint32_t>(hal.get_dev_addr(HalDramMemAddrType::DRAM_BACKED_COMMAND_QUEUES)),
         .issue_alignment = backing.issue_alignment(),
-        .issue_q_wr_addr = mem_map.get_host_command_queue_addr(CommandQueueHostAddrType::ISSUE_Q_WR),
+        .issue_q_wr_addr = issue_q_wr_addr,
         .prefetcher_noc_x = static_cast<uint32_t>(fetch_queue.prefetcher_core.x),
         .prefetcher_noc_y = static_cast<uint32_t>(fetch_queue.prefetcher_core.y),
         .fetch_queue = fetch_queue.layout,
         .prefetch_q_rd_addr = mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::PREFETCH_Q_RD, cq_id),
+        .marker_addr = marker_addr,
     };
 
     // Where the runtime left the queue and the workers.

@@ -8,6 +8,8 @@
 
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
+#include "tt_metal/impl/dispatch/device_command.hpp"
+#include "tt_metal/impl/dispatch/device_command_calculator.hpp"
 
 namespace tt::tt_metal::replay {
 
@@ -109,6 +111,73 @@ void CommandQueue::fetch_queue_write(uint32_t command_size_B, bool stall_prefetc
             settings_.prefetcher_noc_x, settings_.prefetcher_noc_y, fetch_queue_.write_ptr(), &entry, sizeof(entry));
     }
     fetch_queue_.advance();
+}
+
+uint32_t CommandQueue::read_marker() const {
+    TT_FATAL(settings_.marker_addr != 0, "The handover of CQ {} has no word for markers", settings_.cq_id);
+    uint32_t marker = 0;
+    memory_.read(settings_.dram_noc_x, settings_.dram_noc_y, marker_address(), &marker, sizeof(marker));
+    return marker;
+}
+
+uint32_t CommandQueue::record_marker(const DeviceSettings& device, const WorkerState& workers) {
+    // Go on from what is in the word, so that a marker of an earlier replayer isn't taken for this one.
+    const uint32_t marker = (last_marker_ ? *last_marker_ : read_marker()) + 1;
+
+    std::vector<uint32_t> sub_devices;
+    for (uint32_t i = 0; i < device.replay.num_worker_cores.size(); ++i) {
+        if (device.replay.num_worker_cores[i] != 0) {
+            sub_devices.push_back(i);
+        }
+    }
+    TT_FATAL(!sub_devices.empty(), "The handover names no sub-device with worker cores");
+
+    // The bank of the queue, in the encoding of the dispatcher's commands
+    const DramBank* bank = nullptr;
+    for (const DramBank& candidate : device.dram_banks) {
+        if (candidate.noc_x == settings_.dram_noc_x && candidate.noc_y == settings_.dram_noc_y) {
+            bank = &candidate;
+            break;
+        }
+    }
+    TT_FATAL(bank != nullptr, "The queue is in none of the DRAM banks of the handover");
+
+    DeviceCommandCalculator calculator(device.replay.alignments);
+    for (size_t i = 0; i + 1 < sub_devices.size(); ++i) {
+        calculator.add_dispatch_wait();
+    }
+    calculator.add_dispatch_wait_with_prefetch_stall();
+    calculator.add_dispatch_write_linear<true, true>(sizeof(marker));
+    const uint32_t size_B = calculator.write_offset_bytes();
+
+    void* cmd_region = issue_queue_reserve(size_B);
+    HugepageDeviceCommand command_sequence(device.replay.alignments, cmd_region, size_B);
+    // Wait for the workers of every sub-device, leaving their counters as they are: the next replay waits for the same.
+    for (uint32_t sub_device : sub_devices) {
+        const uint32_t stream = device.replay.dispatch_stream_index[sub_device];
+        const uint32_t count = workers.expected_num_workers_completed[sub_device];
+        if (sub_device != sub_devices.back()) {
+            command_sequence.add_dispatch_wait(CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM, 0, stream, count);
+        } else {
+            command_sequence.add_dispatch_wait_with_prefetch_stall(
+                CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM | CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, stream, count);
+        }
+    }
+    command_sequence.add_dispatch_write_linear<true, true>(0, bank->noc_xy, marker_address(), sizeof(marker), &marker);
+    publish(size_B);
+    last_marker_ = marker;
+    return marker;
+}
+
+bool CommandQueue::marker_reached(uint32_t marker) const {
+    // The word goes past markers that nobody waited for, and may wrap around.
+    return static_cast<int32_t>(read_marker() - marker) >= 0;
+}
+
+void CommandQueue::wait_for_marker(uint32_t marker) const {
+    while (!marker_reached(marker)) {
+        memory_.yield();
+    }
 }
 
 CommandQueueState CommandQueue::state() const {

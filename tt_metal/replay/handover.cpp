@@ -102,7 +102,8 @@ void save_handover(const Handover& handover, std::ostream& out) {
         cq.prefetcher_noc_y,
         fb::CreateFetchQueueLayout(
             fbb, layout.base, layout.limit, layout.entry_size_B, layout.max_command_size_B, layout.cached),
-        cq.prefetch_q_rd_addr);
+        cq.prefetch_q_rd_addr,
+        cq.marker_addr);
 
     const auto& state = handover.cq_state;
     const auto cq_state = fb::CreateCommandQueueState(
@@ -181,6 +182,7 @@ Handover load_handover(ttsl::Span<const std::byte> file) {
                 .cached = layout.cached(),
             },
         .prefetch_q_rd_addr = cq.prefetch_q_rd_addr(),
+        .marker_addr = cq.marker_addr(),
     };
 
     const auto& state = required(in.cq_state(), "command queue state");
