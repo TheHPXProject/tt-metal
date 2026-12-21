@@ -63,14 +63,12 @@ foreach(
 endforeach()
 
 # Single headers. Those of tt-llk's tests: how a compute processor starts without tt-metal's firmware (boot.h,
-# ckernel_helper.h), and the calls of the library without the LLK API. Nothing else of the tests is meant for others.
+# ckernel_helper.h). Nothing else of the tests is meant for others.
 foreach(
     header
     hw/inc/internal/risc_attribs.h
     tt-llk/tests/helpers/include/boot.h
     tt-llk/tests/helpers/include/ckernel_helper.h
-    tt-llk/tests/helpers/include/llk_lib_math_wrappers.h
-    tt-llk/tests/helpers/include/llk_lib_pack_wrappers.h
 )
     cmake_path(GET header PARENT_PATH parent)
     install(FILES "${_metal}/${header}" DESTINATION "${_prefix}/${parent}")
