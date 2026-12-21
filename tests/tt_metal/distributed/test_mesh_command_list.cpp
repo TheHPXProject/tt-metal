@@ -6,17 +6,21 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -790,6 +794,72 @@ private:
     size_t num_writes_ = 0;
 };
 
+// A command list to replay without the runtime: the loopback of UpdatesTensorArgumentForSubsequentReplays, which copies
+// its input to the output, saved with input A bound. Input B is to be patched in.
+class SavedLoopback {
+public:
+    explicit SavedLoopback(MeshDevice& mesh_device) :
+        input_a(MeshTensor::allocate_on_device(mesh_device, dram_tensor_spec(kNumPages))),
+        input_b(MeshTensor::allocate_on_device(mesh_device, dram_tensor_spec(kNumPages))),
+        output(MeshTensor::allocate_on_device(mesh_device, dram_tensor_spec(kNumPages))),
+        data_a(kNumPages * kPageSize / sizeof(uint32_t)),
+        data_b(data_a.size()),
+        zeros(data_a.size(), 0),
+        workload_(make_loopback_workload(mesh_device, input_a, output, "replayer")) {
+        auto& cq = mesh_device.mesh_command_queue(0);
+        CommandListBuilder builder(mesh_device);
+        builder.set_keep_host_copy(true);
+        builder.add(
+            cq,
+            workload_,
+            patchable_input(workload_.get_programs().begin()->second, CmdListTensorArgName{"input"}));
+        command_list_.emplace(builder.build(cq));
+        std::ostringstream out;
+        command_list_->save(out);
+        image = out.str();
+
+        for (size_t i = 0; i < data_a.size(); ++i) {
+            data_a[i] = static_cast<uint32_t>(i);
+            data_b[i] = 0x80000000u + static_cast<uint32_t>(i);
+        }
+        write_tensor(input_a, data_a);
+        write_tensor(input_b, data_b);
+        write_tensor(output, zeros);
+
+        // The words the list holds for the input, as save() recorded them: the base address, then its field, which
+        // input B shares with input A, having the same TensorSpec.
+        namespace fb = distributed::flatbuffer;
+        const auto* saved = fb::GetCommandListImage(image.data());
+        TT_FATAL(saved->args()->size() == 1, "The list has one parameter, the input");
+        const auto* target = saved->args()->Get(0)->targets()->Get(0);
+        const auto* stream = saved->streams()->Get(target->stream())->words();
+        words_b.assign(
+            stream->begin() + target->offset() / sizeof(uint32_t),
+            stream->begin() + target->offset() / sizeof(uint32_t) + target->num_words());
+        TT_FATAL(words_b.front() == input_a.mesh_buffer().address(), "The list was saved with input A");
+        words_b.front() = input_b.mesh_buffer().address();
+    }
+
+    ttsl::Span<const std::byte> image_bytes() const {
+        return {reinterpret_cast<const std::byte*>(image.data()), image.size()};
+    }
+
+    static constexpr uint32_t kNumPages = 2;
+
+    MeshTensor input_a;
+    MeshTensor input_b;
+    MeshTensor output;
+    std::vector<uint32_t> data_a;
+    std::vector<uint32_t> data_b;
+    std::vector<uint32_t> zeros;
+    std::string image;              // the file of CommandList::save()
+    std::vector<uint32_t> words_b;  // what to patch the parameter "input" with, for input B
+
+private:
+    MeshWorkload workload_;
+    std::optional<CommandList> command_list_;  // keeps its buffers on the device
+};
+
 TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
     // As on the card: a device with the dispatch firmware, and its command queues in DRAM.
     if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
@@ -797,47 +867,10 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
         GTEST_SKIP() << "Needs a device with dispatch firmware and TT_METAL_DRAM_BACKED_CQ=1";
     }
 
-    // The loopback of UpdatesTensorArgumentForSubsequentReplays, saved with input A bound.
-    constexpr uint32_t num_pages = 2;
-    const auto tensor_spec = dram_tensor_spec(num_pages);
-    MeshTensor input_a = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
-    MeshTensor input_b = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
-    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
-    auto workload = make_loopback_workload(*mesh_device_, input_a, output, "replayer");
-    const CmdListTensorArgName input_param{"input"};
+    SavedLoopback loopback(*mesh_device_);
     auto& cq = mesh_device_->mesh_command_queue(0);
-    CommandListBuilder builder(*mesh_device_);
-    builder.set_keep_host_copy(true);
-    builder.add(cq, workload, patchable_input(workload.get_programs().begin()->second, input_param));
-    auto command_list = builder.build(cq);
-    std::ostringstream out;
-    command_list.save(out);
-    const std::string image = out.str();
-    const ttsl::Span<const std::byte> image_bytes(reinterpret_cast<const std::byte*>(image.data()), image.size());
-
-    std::vector<uint32_t> data_a(num_pages * kPageSize / sizeof(uint32_t));
-    std::vector<uint32_t> data_b(data_a.size());
-    for (size_t i = 0; i < data_a.size(); ++i) {
-        data_a[i] = static_cast<uint32_t>(i);
-        data_b[i] = 0x80000000u + static_cast<uint32_t>(i);
-    }
-    const std::vector<uint32_t> zeros(data_a.size(), 0);
-    write_tensor(input_a, data_a);
-    write_tensor(input_b, data_b);
-    write_tensor(output, zeros);
-
-    // The words the list holds for the input, as save() recorded them: the base address, then its field, which input
-    // B shares with input A, having the same TensorSpec.
-    namespace fb = distributed::flatbuffer;
-    const auto* saved = fb::GetCommandListImage(image.data());
-    ASSERT_EQ(saved->args()->size(), 1u);
-    const auto* target = saved->args()->Get(0)->targets()->Get(0);
-    const auto* stream = saved->streams()->Get(target->stream())->words();
-    std::vector<uint32_t> words_b(
-        stream->begin() + target->offset() / sizeof(uint32_t),
-        stream->begin() + target->offset() / sizeof(uint32_t) + target->num_words());
-    ASSERT_EQ(words_b.front(), input_a.mesh_buffer().address());
-    words_b.front() = input_b.mesh_buffer().address();
+    const auto image_bytes = loopback.image_bytes();
+    const std::vector<uint32_t>& words_b = loopback.words_b;
 
     ClusterMemory memory(*mesh_device_);
 
@@ -853,8 +886,8 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
         replay::take_back(*mesh_device_, 0, replay_cq.state(), handover.workers);
     }
     Finish(cq);
-    EXPECT_EQ(read_tensor(output), data_a);
-    write_tensor(output, zeros);
+    EXPECT_EQ(read_tensor(loopback.output), loopback.data_a);
+    write_tensor(loopback.output, loopback.zeros);
 
     // Once more, with the input patched to B by the replayer, which takes the queue over from the file of the handover,
     // as on the card.
@@ -890,7 +923,7 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
         if (const char* dir = std::getenv("TT_METAL_REPLAY_SAVE_DIR")) {
             const std::filesystem::path path(dir);
             std::filesystem::create_directories(path);
-            std::ofstream(path / "command_list.bin", std::ios::binary) << image;
+            std::ofstream(path / "command_list.bin", std::ios::binary) << loopback.image;
             std::ofstream(path / "handover.bin", std::ios::binary) << file;
             std::ofstream words(path / "input_b.txt");
             for (uint32_t word : words_b) {
@@ -901,7 +934,105 @@ TEST_F(CommandListTest, ReplaysASavedListWithoutTheRuntime) {
         }
     }
     Finish(cq);
-    EXPECT_EQ(read_tensor(output), data_b);
+    EXPECT_EQ(read_tensor(loopback.output), loopback.data_b);
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    TT_FATAL(in.good(), "Can't open {}", path.string());
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// Under its name only once it is complete: another process waits for it
+void write_file(const std::filesystem::path& path, const std::string& contents) {
+    std::filesystem::path unfinished = path;
+    unfinished += ".tmp";
+    {
+        std::ofstream out(unfinished, std::ios::binary);
+        out << contents;
+        out.close();
+        TT_FATAL(out.good(), "Can't write {}", path.string());
+    }
+    std::filesystem::rename(unfinished, path);
+}
+
+ttsl::Span<const std::byte> bytes_of(const std::string& file) {
+    return {reinterpret_cast<const std::byte*>(file.data()), file.size()};
+}
+
+// What the replayer on the card does (tensix_replay of TheHPXProject/hpx-blackhole-modules), from the same files, in
+// this process
+void replay_from_files(const std::filesystem::path& dir, replay::DeviceMemory& memory) {
+    const std::string image = read_file(dir / "command_list.bin");
+    const std::string file = read_file(dir / "handover.bin");
+    std::vector<uint32_t> words;
+    std::istringstream in(read_file(dir / "input_b.txt"));
+    for (uint32_t word = 0; in >> std::hex >> word;) {
+        words.push_back(word);
+    }
+
+    auto handover = replay::load_handover(bytes_of(file));
+    replay::CommandList replayed(bytes_of(image), handover.device);
+    replayed.write_to_device(memory);
+    replay::CommandQueue cq(memory, handover.cq, handover.cq_state);
+    replayed.update_args(cq, {.tensor_args = {{"input", words}}});
+    replayed.replay(cq, handover.workers);
+
+    handover.cq_state = cq.state();
+    std::ostringstream out;
+    replay::save_handover(handover, out);
+    write_file(dir / "handover-after.bin", out.str());
+}
+
+// The host's half of a replay on the card. This process keeps the device open, and leaves in TT_METAL_REPLAY_DIR what
+// a replayer on one of the card's L2CPUs needs: the list, the words for input B and, last, the handover. It then waits
+// for handover-after.bin, takes the queue back, and compares the output. With TT_METAL_REPLAY_HERE=1 it replays the
+// files itself, to try all but the card's half in a simulator, whose device no other process can reach.
+TEST_F(CommandListTest, ReplaysASavedListInAnotherProcess) {
+    const char* dir_name = std::getenv("TT_METAL_REPLAY_DIR");
+    if (dir_name == nullptr) {
+        GTEST_SKIP() << "Needs TT_METAL_REPLAY_DIR, a directory to exchange files with the replayer";
+    }
+    if (!MetalContext::instance(mesh_device_->impl().get_context_id()).get_cluster().runs_dispatch_firmware() ||
+        !host_cq(*mesh_device_->get_devices().front(), 0).backing().is_dram_backed()) {
+        GTEST_SKIP() << "Needs a device with dispatch firmware and TT_METAL_DRAM_BACKED_CQ=1";
+    }
+
+    const std::filesystem::path dir(dir_name);
+    const std::filesystem::path after = dir / "handover-after.bin";
+    std::filesystem::create_directories(dir);
+    // of an earlier run: its queue is gone
+    std::filesystem::remove(after);
+
+    SavedLoopback loopback(*mesh_device_);
+    std::ostringstream words;
+    for (uint32_t word : loopback.words_b) {
+        words << std::hex << word << '\n';
+    }
+    std::ostringstream handover;
+    replay::save_handover(replay::hand_over(*mesh_device_, 0), handover);
+    write_file(dir / "command_list.bin", loopback.image);
+    write_file(dir / "input_b.txt", words.str());
+    write_file(dir / "handover.bin", handover.str());
+
+    // From here to take_back() the queue belongs to the replayer: nothing of the runtime may use it.
+    if (std::getenv("TT_METAL_REPLAY_HERE") != nullptr) {
+        ClusterMemory memory(*mesh_device_);
+        replay_from_files(dir, memory);
+    } else {
+        std::cout << "Waiting for " << after.string() << std::endl;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+        while (!std::filesystem::exists(after) && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        // The queue may be anywhere then, so it isn't taken back.
+        ASSERT_TRUE(std::filesystem::exists(after)) << "The replayer didn't answer within 10 minutes";
+    }
+
+    const auto left = replay::load_handover(bytes_of(read_file(after)));
+    replay::take_back(*mesh_device_, 0, left.cq_state, left.workers);
+    Finish(mesh_device_->mesh_command_queue(0));
+    EXPECT_EQ(read_tensor(loopback.output), loopback.data_b);
 }
 
 TEST_F(CommandListTest, UpdatesTensorBindingsThatCrossPatchWindows) {
