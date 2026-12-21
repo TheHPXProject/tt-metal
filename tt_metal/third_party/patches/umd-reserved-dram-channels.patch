@@ -1,0 +1,93 @@
+diff --git a/tt-umd-workload/api/tt-umd-workload/chip/chip.hpp b/tt-umd-workload/api/tt-umd-workload/chip/chip.hpp
+index 7ca5a78..38f6d43 100644
+--- a/tt-umd-workload/api/tt-umd-workload/chip/chip.hpp
++++ b/tt-umd-workload/api/tt-umd-workload/chip/chip.hpp
+@@ -50,6 +50,12 @@ public:
+ 
+     void set_barrier_address_params(const BarrierAddressParams& barrier_address_params);
+ 
++    /**
++     * DRAM channels that get no memory barriers, bit i for channel i: their memory belongs to somebody else, such as
++     * Linux on the L2CPUs of a Blackhole. To be set before start_device(), which resets the barriers.
++     */
++    void set_dram_channels_without_barrier(std::uint32_t channels) { dram_channels_without_barrier_ = channels; }
++
+     const ChipInfo& get_chip_info();
+ 
+     virtual TTDevice* get_tt_device() = 0;
+@@ -157,6 +163,7 @@ public:
+     // TODO: This should be private, once enough stuff is moved inside chip.
+     // Probably also moved to LocalChip.
+     DeviceDramAddressParams dram_address_params;
++    std::uint32_t dram_channels_without_barrier_ = 0;
+     DeviceL1AddressParams l1_address_params;
+ 
+ protected:
+diff --git a/tt-umd-workload/api/tt-umd-workload/cluster.hpp b/tt-umd-workload/api/tt-umd-workload/cluster.hpp
+index f30143e..92dff5b 100644
+--- a/tt-umd-workload/api/tt-umd-workload/cluster.hpp
++++ b/tt-umd-workload/api/tt-umd-workload/cluster.hpp
+@@ -238,6 +238,12 @@ public:
+      */
+     void set_barrier_address_params(const BarrierAddressParams& barrier_address_params);
+ 
++    /**
++     * DRAM channels that get no memory barriers, bit i for channel i: their memory belongs to somebody else, such as
++     * Linux on the L2CPUs of a Blackhole. To be set before start_device(), which resets the barriers.
++     */
++    void set_dram_channels_without_barrier(std::uint32_t channels);
++
+     /**
+      * Maps a core into host address space, anchored at an address on that core. Reads and writes
+      * through the returned window address it as offsets from that anchor. The window is created
+diff --git a/tt-umd-workload/src/chip/local_chip.cpp b/tt-umd-workload/src/chip/local_chip.cpp
+index b80d06a..7f330e7 100644
+--- a/tt-umd-workload/src/chip/local_chip.cpp
++++ b/tt-umd-workload/src/chip/local_chip.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "tt-umd-workload/chip/local_chip.hpp"
+ 
++#include <algorithm>
+ #include <fmt/format.h>
+ 
+ #include <cstdint>
+@@ -538,7 +539,20 @@ void LocalChip::set_remote_transfer_ethernet_cores(const std::unordered_set<Core
+ void LocalChip::set_remote_transfer_ethernet_cores(const std::set<uint32_t>&) {}
+ 
+ void LocalChip::set_membar_flag(
+-    const std::vector<CoreCoord>& cores, const uint32_t barrier_value, const uint64_t barrier_addr) {
++    const std::vector<CoreCoord>& all_cores, const uint32_t barrier_value, const uint64_t barrier_addr) {
++    // Every barrier passes here: none on the DRAM channels that belong to somebody else.
++    std::vector<CoreCoord> cores = all_cores;
++    if (dram_channels_without_barrier_ != 0) {
++        const auto reserved = [&](const CoreCoord& core) {
++            if (get_soc_descriptor().get_coord_at(core.to_pair(), core.coord_system).core_type != CoreType::DRAM) {
++                return false;
++            }
++            // x of a DRAM core's logical coordinate is its channel
++            const auto channel = get_soc_descriptor().translate_coord_to(core, CoordSystem::LOGICAL).x;
++            return (dram_channels_without_barrier_ >> channel & 1) != 0;
++        };
++        cores.erase(std::remove_if(cores.begin(), cores.end(), reserved), cores.end());
++    }
+     tt_driver_atomics::sfence();  // Ensure that writes before this do not get reordered
+     std::unordered_set<CoreCoord> cores_synced = {};
+     std::vector<uint32_t> barrier_val_vec = {barrier_value};
+diff --git a/tt-umd-workload/src/cluster.cpp b/tt-umd-workload/src/cluster.cpp
+index d12bb5c..f82f59e 100644
+--- a/tt-umd-workload/src/cluster.cpp
++++ b/tt-umd-workload/src/cluster.cpp
+@@ -1407,6 +1407,12 @@ void Cluster::set_barrier_address_params(const BarrierAddressParams& barrier_add
+     }
+ }
+ 
++void Cluster::set_dram_channels_without_barrier(std::uint32_t channels) {
++    for (auto& [_, chip] : chips_) {
++        chip->set_dram_channels_without_barrier(channels);
++    }
++}
++
+ std::unique_ptr<ClusterDescriptor> Cluster::create_cluster_descriptor(
+     const std::string& sdesc_path,
+     IODeviceType device_type,

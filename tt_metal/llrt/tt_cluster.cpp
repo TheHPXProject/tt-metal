@@ -372,6 +372,10 @@ void Cluster::initialize_device_drivers() {
         this->assign_mem_channels_to_devices(mmio_device_id, controlled_devices);
     }
 
+    // UMD puts barriers on all DRAM channels by itself: when it starts the device, so this comes first, and with an L1
+    // barrier on all cores.
+    this->driver_->set_dram_channels_without_barrier(rtoptions_.get_reserved_dram_channels());
+
     umd::DeviceParams default_params;
     this->start_driver(default_params);
 
@@ -491,7 +495,8 @@ void Cluster::get_metal_desc_from_tt_desc() {
             this->get_cluster_desc()->get_board_type(id),
             this->target_type_ == TargetDevice::Silicon ? read_mrisc_noc2axi_ports(this->driver_->get_tt_device(id))
                                                         : std::nullopt,
-            dram_view_size_limit);
+            dram_view_size_limit,
+            rtoptions_.get_reserved_dram_channels());
         if (dram_view_size_limit.has_value()) {
             log_info(
                 tt::LogDevice,
@@ -1254,7 +1259,10 @@ void Cluster::dram_barrier(ChipId chip_id) const {
     TT_ASSERT(this->hal_ != nullptr, "Hal is not set. Need to call set_hal() first.");
     std::unordered_set<uint32_t> dram_channels;
     for (uint32_t channel = 0; channel < this->get_soc_desc(chip_id).get_num_dram_channels(); channel++) {
-        dram_channels.insert(channel);
+        // a reserved channel is somebody else's memory, the barrier's word included
+        if ((rtoptions_.get_reserved_dram_channels() >> channel & 1) == 0) {
+            dram_channels.insert(channel);
+        }
     }
     this->driver_->dram_membar(chip_id, dram_channels);
 }

@@ -468,6 +468,9 @@ class RunTimeOptions {
     bool dram_backed_cq_env_var_set = false;
     bool dram_backed_cq = false;
 
+    // DRAM channels the runtime doesn't touch, bit i for channel i (TT_METAL_RESERVED_DRAM_CHANNELS)
+    uint32_t reserved_dram_channels = 0;
+
     // Bypass FD CQ payload copies for simulator tensor preloads (TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES=1)
     bool simulator_direct_tensor_writes = false;
 
@@ -1194,6 +1197,7 @@ public:
 
     bool is_dram_backed_cq_specified() const { return dram_backed_cq_env_var_set; }
     bool get_dram_backed_cq() const { return dram_backed_cq; }
+    uint32_t get_reserved_dram_channels() const { return reserved_dram_channels; }
     void set_dram_backed_cq(bool enable) { dram_backed_cq = enable; }
 
     bool get_simulator_direct_tensor_writes() const { return simulator_direct_tensor_writes; }

@@ -138,6 +138,7 @@ enum class EnvVarID {
     TT_METAL_FORCE_JIT_COMPILE,                         // Force JIT compilation
     TT_METAL_DISABLE_SFPLOADMACRO,                      // Disable use of SFPLOADMACRO instructions
     TT_METAL_DRAM_BACKED_CQ,                            // Store command queues in device DRAM
+    TT_METAL_RESERVED_DRAM_CHANNELS,                    // DRAM channels the runtime leaves alone
     TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES,            // Simulator tensor preload bypasses FD CQ copies
     TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS,              // Serve simulated chips over sockets
     TT_METAL_SIMULATOR_DRAM_UNCAPPED,                   // Quasar emulator: address all the DRAM the descriptor declares
@@ -1182,6 +1183,25 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             this->dram_backed_cq_env_var_set = true;
             this->dram_backed_cq = is_env_enabled(value);
             break;
+
+        // TT_METAL_RESERVED_DRAM_CHANNELS
+        // DRAM channels that belong to somebody else, such as Linux on the L2CPUs of a Blackhole, whose memory is
+        // channels 5, 6 and 7: no buffers, command queues or barriers there, and no programs on the DRAM cores. The
+        // kernels need a number of banks they have a division for, such as a power of two, so channel 4 goes with them.
+        // Default: none
+        // Usage: export TT_METAL_RESERVED_DRAM_CHANNELS=4,5,6,7
+        case EnvVarID::TT_METAL_RESERVED_DRAM_CHANNELS: {
+            this->reserved_dram_channels = 0;
+            std::istringstream channels(value);
+            for (std::string channel; std::getline(channels, channel, ',');) {
+                TT_FATAL(
+                    channel.size() == 1 && channel[0] >= '0' && channel[0] <= '7',
+                    "TT_METAL_RESERVED_DRAM_CHANNELS={}: expected channels from 0 to 7, separated by commas",
+                    value);
+                this->reserved_dram_channels |= 1u << (channel[0] - '0');
+            }
+            break;
+        }
 
         // TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES
         // Use synchronous direct buffer writes for simulator tensor preloads instead of FD CQ copies.

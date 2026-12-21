@@ -544,7 +544,9 @@ size_t select_dram_endpoint_table(
 }  // namespace
 
 void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
-    const std::optional<uint32_t>& mrisc_noc2axi_ports, std::optional<uint64_t> dram_view_size_limit) {
+    const std::optional<uint32_t>& mrisc_noc2axi_ports,
+    std::optional<uint64_t> dram_view_size_limit,
+    uint32_t reserved_dram_channels) {
     YAML::Node device_descriptor_yaml = YAML::LoadFile(this->device_descriptor_file_path);
     this->dram_view_size = device_descriptor_yaml["dram_view_size"].as<uint64_t>();
     if (dram_view_size_limit.has_value()) {
@@ -587,6 +589,10 @@ void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
 
     const DramEndpointTable& table = tables[selected_table];
     for (const DramViewEntry& view : table.views) {
+        // No bank on a channel that is somebody else's (TT_METAL_RESERVED_DRAM_CHANNELS)
+        if ((reserved_dram_channels >> view.channel & 1) != 0) {
+            continue;
+        }
         add_dram_view(view.channel, view.entry, table.eth_endpoint_key, table.worker_endpoint_key);
     }
 }
@@ -724,9 +730,10 @@ metal_SocDescriptor::metal_SocDescriptor(
     const SocDescriptor& other,
     const tt::BoardType& /*board_type*/,
     std::optional<uint32_t> mrisc_noc2axi_ports,
-    std::optional<uint64_t> dram_view_size_limit) :
+    std::optional<uint64_t> dram_view_size_limit,
+    uint32_t reserved_dram_channels) :
     SocDescriptor(other) {
-    this->load_dram_metadata_from_device_descriptor(mrisc_noc2axi_ports, dram_view_size_limit);
+    this->load_dram_metadata_from_device_descriptor(mrisc_noc2axi_ports, dram_view_size_limit, reserved_dram_channels);
     this->generate_logical_eth_coords_mapping();
     this->generate_physical_routing_to_profiler_flat_id();
 }

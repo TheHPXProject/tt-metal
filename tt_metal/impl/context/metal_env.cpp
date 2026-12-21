@@ -130,6 +130,13 @@ namespace {
 // GCB credit targets resolve sender coordinates from each device's SOC descriptor.
 bool should_enable_blackhole_dram_programmable_cores(const Cluster& cluster, const llrt::RunTimeOptions& rtoptions) {
     const auto override = rtoptions.get_blackhole_dram_programmable_cores_override();
+    if (rtoptions.get_reserved_dram_channels() != 0) {
+        // Their firmware and resets are for the DRAM cores of all channels, the reserved ones included.
+        TT_FATAL(
+            !override.value_or(false),
+            "TT_METAL_RESERVED_DRAM_CHANNELS can't be used with TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1");
+        return false;
+    }
     if (override.has_value()) {
         log_info(
             tt::LogMetal,
@@ -280,6 +287,8 @@ void MetalEnvImpl::initialize_base_objects() {
     if (!enable_dram_cores) {
         dram_cores_off_reason_ = dram_cores_override.has_value()
                                      ? "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0"
+                                 : this->rtoptions_->get_reserved_dram_channels() != 0
+                                     ? "TT_METAL_RESERVED_DRAM_CHANNELS is set"
                                      : "they auto-enable on Blackhole with firmware >= 19.12.0.0";
     } else if (
         platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon) {

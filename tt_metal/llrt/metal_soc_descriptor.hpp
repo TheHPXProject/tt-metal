@@ -76,7 +76,9 @@ public:
         const SocDescriptor& other,
         const tt::BoardType& board_type,
         std::optional<uint32_t> mrisc_noc2axi_ports,
-        std::optional<uint64_t> dram_view_size_limit = std::nullopt);
+        std::optional<uint64_t> dram_view_size_limit = std::nullopt,
+        // bit i: channel i belongs to somebody else and gets no DRAM view (TT_METAL_RESERVED_DRAM_CHANNELS)
+        uint32_t reserved_dram_channels = 0);
 
     tt::tt_metal::CoreCoord get_preferred_worker_core_for_dram_view(int dram_view, uint8_t noc) const;
     tt::tt_metal::CoreCoord get_preferred_eth_core_for_dram_view(int dram_view, uint8_t noc) const;
@@ -150,7 +152,9 @@ private:
     bool is_noc0_dram_endpoint(const tt::tt_metal::CoreCoord& translated_coord) const;
 
     void load_dram_metadata_from_device_descriptor(
-        const std::optional<uint32_t>& mrisc_noc2axi_ports, std::optional<uint64_t> dram_view_size_limit);
+        const std::optional<uint32_t>& mrisc_noc2axi_ports,
+        std::optional<uint64_t> dram_view_size_limit,
+        uint32_t reserved_dram_channels);
     // Appends a DRAM view on `channel` (device-descriptor numbering, with harvested-channel gaps) whose
     // address offset and endpoints come from `dram_view`, an entry of dram_views or harvested_dram_views,
     // with the endpoints read from the given keys.

@@ -7,6 +7,24 @@ if(TT_METAL_USE_EMULE)
     set(TT_UMD_BUILD_EMULE ON CACHE BOOL "Enable SWEmuleChip (forwarded from TT_METAL_USE_EMULE)" FORCE)
 endif()
 
+# UMD puts memory barriers on all DRAM channels by itself. TT_METAL_RESERVED_DRAM_CHANNELS needs it to leave some out,
+# which UMD can't do yet: this adds Cluster::set_dram_channels_without_barrier(). Applied once; tt-metal doesn't compile
+# without it.
+file(READ umd/tt-umd-workload/api/tt-umd-workload/cluster.hpp umd_cluster_hpp)
+if(NOT umd_cluster_hpp MATCHES "set_dram_channels_without_barrier")
+    execute_process(
+        COMMAND
+            git apply ${CMAKE_CURRENT_SOURCE_DIR}/patches/umd-reserved-dram-channels.patch
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/umd
+        RESULT_VARIABLE umd_patch_result
+        ERROR_VARIABLE umd_patch_error
+    )
+    if(NOT umd_patch_result EQUAL 0)
+        message(FATAL_ERROR "Can't apply patches/umd-reserved-dram-channels.patch to UMD: ${umd_patch_error}")
+    endif()
+endif()
+unset(umd_cluster_hpp)
+
 add_subdirectory(umd)
 
 # Propagate ENABLE_TRACY into Tracy's option before add_subdirectory(tracy).
