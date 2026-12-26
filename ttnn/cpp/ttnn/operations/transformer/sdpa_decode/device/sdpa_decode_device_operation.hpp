@@ -8,10 +8,10 @@
 #include <climits>
 #include <cstdint>
 #include <optional>
-
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <variant>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 #include "sdpa_decode_device_operation_types.hpp"
@@ -86,10 +86,21 @@ struct SdpaDecodeDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+    // The program as a Metal 2.0 program (a ProgramSpec and its ProgramRunArgs), so that tt-metal's command lists can
+    // record it: they take only programs made from a ProgramSpec, with tensor parameters and named kernel arguments.
+    // It replaces create_descriptor (a ProgramDescriptor); the core split, the chunking, the buffers' sizes and the
+    // kernels' computation are those of the descriptor version. One factory for every form (paged or not, MLA,
+    // sharded Q/output, speculative positions): they are branches inside, as they were in create_descriptor.
+    struct SdpaDecodeProgramFactory {
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value);
+    };
+
+    // No cache-hit override: every runtime argument is a function of hashed attributes (the positions come from the
+    // cur_pos tensor, read on the device, or from the hashed cur_pos vector), and the framework rebinds the tensors.
+    using program_factory_t = std::variant<SdpaDecodeProgramFactory>;
 
     static void validate_on_program_cache_miss(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);

@@ -10,19 +10,23 @@
 #include <cstdint>
 #include <map>
 #include <numeric>
+#include <filesystem>
+#include <initializer_list>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "ttnn/operation.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt;
 using namespace tt::constants;
@@ -30,7 +34,7 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim {
 
-ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts SdpaDecodeDeviceOperation::SdpaDecodeProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
@@ -234,13 +238,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
                                      ? program_config->exp_approx_mode.value()
                                      : true;
 
-    // ========== Buffer Pointers & Metadata ==========
-    auto* q_buffer = input_tensor_q.buffer();
-    auto* k_buffer = input_tensor_k.buffer();
-    auto* v_buffer = input_tensor_v.buffer();
-    auto* out_buffer = output_tensor.buffer();
-
-    // Optional tensor buffers and metadata
+    // ========== Optional Tensor Metadata ==========
     Buffer* cur_pos_buffer = use_cur_pos_tensor ? cur_pos_tensor.value().buffer() : nullptr;
     Buffer* page_table_buffer = is_paged_attention ? page_table_tensor.value().buffer() : nullptr;
     const bool is_cur_pos_tensor_sharded = use_cur_pos_tensor && cur_pos_tensor.value().is_sharded();
@@ -618,129 +616,211 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             tt::LogOp, "  group[{}]: physical=({}, {})", i, reduction_group_core_xs[i], reduction_group_core_ys[i]);
     }
 
-    // ========== Program Descriptor ==========
-    ProgramDescriptor desc;
+    // ========== Metal 2.0 program ==========
+    // What follows was a ProgramDescriptor (circular buffers by index, positional kernel arguments, buffer addresses
+    // in runtime arguments). It is now a ProgramSpec with the same buffers, kernels and argument values: dataflow
+    // buffers (DFBs) by name, named compile-time and runtime arguments, and the tensors as tensor parameters bound to
+    // the kernels, which is what tt-metal's command lists need to record the program and patch its tensors.
+    //
+    // The program runs on the active cores only. The descriptor version placed its buffers and kernels on the whole
+    // grid and gave the idle cores arguments that made every kernel return at once (an address of 0, or 65 as
+    // do_reduce); the active cores, their order and what each of them computes are unchanged.
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    // ========== Circular Buffer Creation ==========
-    // Unified helper: tile!=nullptr sets tile_dims, buffer!=nullptr sets globally allocated address
-    auto add_cb = [&](CBIndex idx,
-                      uint32_t total_size,
-                      tt::DataFormat df,
-                      uint32_t page_size,
-                      const tt::tt_metal::Tile* tile = nullptr,
-                      Buffer* buffer = nullptr) {
-        CBFormatDescriptor format{
-            .buffer_index = static_cast<uint8_t>(idx),
-            .data_format = df,
-            .page_size = page_size,
-        };
-        if (tile != nullptr) {
-            format.tile = TileDescriptor{*tile};
-        }
-        CBDescriptor cb{
-            .total_size = total_size,
-            .core_ranges = core_grid,
-            .format_descriptors = {format},
-        };
-        if (buffer != nullptr) {
-            cb.buffer = buffer;
-        }
-        desc.cbs.push_back(std::move(cb));
-    };
+    const TensorParamName Q{"q"};
+    const TensorParamName K{"k"};
+    const TensorParamName V{"v"};
+    const TensorParamName CUR_POS{"cur_pos"};
+    const TensorParamName PAGE_TABLE{"page_table"};
+    const TensorParamName ATTN_MASK{"attn_mask"};
+    const TensorParamName ATTENTION_SINK{"attention_sink"};
+    const TensorParamName OUT{"out"};
 
-    // Input CBs
-    add_cb(CBIndex::c_0, q_tiles * q_tile_size, q_df, q_tile_size, &q_tile, q_locally_available ? q_buffer : nullptr);
-    add_cb(CBIndex::c_1, k_tiles * k_tile_size, k_df, k_tile_size);                        // K input
-    add_cb(CBIndex::c_2, v_tiles * v_tile_size, v_df, v_tile_size);                        // V input
-    add_cb(CBIndex::c_3, qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);  // attn_mask
-    if (use_attention_sink) {
-        add_cb(CBIndex::c_4, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
+    const SemaphoreSpecName REDUCER_SEM{"reducer"};
+    const SemaphoreSpecName OUTPUT_SEM{"output"};
+    const SemaphoreSpecName K_MCAST_SEM{"k_mcast"};
+
+    CoreRangeSet active_cores;
+    for (const CoreCoord& core : core_group) {
+        active_cores = active_cores.merge(CoreRangeSet(CoreRange(core)));
     }
-    add_cb(CBIndex::c_5, scale_tiles * scalar_tile_size, scalar_df, scalar_tile_size, &scalar_tile);   // scale
-    add_cb(CBIndex::c_6, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // m_in
-    add_cb(CBIndex::c_7, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // l_in
 
-    // Optional input CBs (cur_pos and page_table - raw data, no tile dims)
+    // ========== Dataflow Buffers ==========
+    // One DFB per circular buffer of the descriptor version (its index in the comments), with the same size, page
+    // size, data format and tile shape. Each kernel binds the DFBs it uses, as producer and/or consumer; the kernels
+    // refer to a DFB by the name of their old circular buffer variable without "cb_" (dfb::q_in for cb_q_in).
+    Group<DataflowBufferSpec> dfbs;
+    Group<DFBBinding> reader_dfbs;
+    Group<DFBBinding> writer_dfbs;
+    Group<DFBBinding> compute_dfbs;
+    auto add_dfb = [&](const char* name,
+                       uint32_t total_size,
+                       tt::DataFormat df,
+                       uint32_t page_size,
+                       const tt::tt_metal::Tile* tile = nullptr,
+                       std::optional<TensorParamName> borrowed_from = std::nullopt) {
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = page_size,
+            .num_entries = total_size / page_size,
+            .data_format_metadata = df,
+            .tile_format_metadata = tile != nullptr ? std::optional<tt::tt_metal::Tile>(*tile) : std::nullopt,
+            // In L1 of a sharded tensor, where the descriptor version gave the circular buffer that tensor's buffer
+            .borrowed_from = std::move(borrowed_from),
+        });
+    };
+    auto bind = [](Group<DFBBinding>& kernel_dfbs, const char* name, DFBEndpointType role) {
+        kernel_dfbs.push_back(
+            DFBBinding{.dfb_spec_name = DFBSpecName{name}, .accessor_name = name, .endpoint_type = role});
+    };
+    // The common case: one kernel fills the buffer, another one empties it (the same kernel for a buffer a kernel
+    // keeps for itself, such as compute's intermediates and the reader's page table)
+    auto flow = [&](const char* name, Group<DFBBinding>& producer, Group<DFBBinding>& consumer) {
+        bind(producer, name, DFBEndpointType::PRODUCER);
+        bind(consumer, name, DFBEndpointType::CONSUMER);
+    };
+    const auto Q_BORROWED = q_locally_available ? std::optional<TensorParamName>(Q) : std::nullopt;
+
+    // Input DFBs
+    add_dfb("q_in", q_tiles * q_tile_size, q_df, q_tile_size, &q_tile, Q_BORROWED);  // c_0
+    if (tilize_q) {
+        // The reader fills q_rm with row-major Q, compute tilizes it into q_in and reads it from there
+        flow("q_in", compute_dfbs, compute_dfbs);
+    } else {
+        flow("q_in", reader_dfbs, compute_dfbs);
+    }
+    add_dfb("k_in", k_tiles * k_tile_size, k_df, k_tile_size);  // c_1
+    flow("k_in", reader_dfbs, compute_dfbs);
+    add_dfb("v_in", v_tiles * v_tile_size, v_df, v_tile_size);  // c_2
+    flow("v_in", reader_dfbs, compute_dfbs);
+    add_dfb("mask_in", qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);  // c_3
+    if (is_causal) {
+        flow("mask_in", writer_dfbs, compute_dfbs);  // the causal mask, generated by the writer
+    } else if (use_attention_mask) {
+        flow("mask_in", reader_dfbs, compute_dfbs);  // the mask tensor, read by the reader
+    } else {
+        flow("mask_in", compute_dfbs, compute_dfbs);  // no mask: compute only names it in its matmul calls
+    }
+    if (use_attention_sink) {
+        add_dfb("attention_sink", statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // c_4
+        flow("attention_sink", reader_dfbs, compute_dfbs);
+    }
+    add_dfb("identity_scale_in", scale_tiles * scalar_tile_size, scalar_df, scalar_tile_size, &scalar_tile);  // c_5
+    flow("identity_scale_in", writer_dfbs, compute_dfbs);
+    add_dfb("m_in", statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // c_6
+    flow("m_in", writer_dfbs, compute_dfbs);
+    add_dfb("l_in", statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // c_7
+    flow("l_in", writer_dfbs, compute_dfbs);
+
+    // Optional input DFBs (cur_pos and page_table - raw data, no tile dims)
     if (use_cur_pos_tensor) {
-        // #44366: cur_pos is consumed by both the writer and compute kernels.
-        // A single shared CB races: whichever consumer pops first drains the
-        // count and the other hangs waiting for tiles. Use one CB per consumer
-        // — c_8 for the writer, c_15 for compute — each with capacity 1. The
-        // reader fills c_8 (from DRAM, or via the aliased sharded buffer)
-        // then does an L1->L1 copy into c_15.
-        add_cb(
-            CBIndex::c_8,
+        // #44366: cur_pos is consumed by both the writer and compute kernels. A single shared buffer races: whichever
+        // consumer pops first drains the count and the other hangs waiting for tiles. Use one per consumer —
+        // writer_cur_pos (c_8) for the writer, compute_cur_pos (c_15) for compute — each with capacity 1. The reader
+        // fills writer_cur_pos (from DRAM, or via the borrowed sharded tensor) then does an L1->L1 copy into
+        // compute_cur_pos.
+        add_dfb(
+            "writer_cur_pos",
             cur_pos_stick_size,
             cur_pos_df,
             cur_pos_stick_size,
             nullptr,
-            is_cur_pos_tensor_sharded ? cur_pos_buffer : nullptr);
-        add_cb(CBIndex::c_15, cur_pos_stick_size, cur_pos_df, cur_pos_stick_size);
+            is_cur_pos_tensor_sharded ? std::optional<TensorParamName>(CUR_POS) : std::nullopt);  // c_8
+        flow("writer_cur_pos", reader_dfbs, writer_dfbs);
+        add_dfb("compute_cur_pos", cur_pos_stick_size, cur_pos_df, cur_pos_stick_size);  // c_15
+        flow("compute_cur_pos", reader_dfbs, compute_dfbs);
     }
     if (is_paged_attention) {
         uint32_t page_table_cb_size = is_page_table_sharded ? B * page_table_stick_size : page_table_stick_size;
-        add_cb(
-            CBIndex::c_9,
+        add_dfb(
+            "page_table",
             page_table_cb_size,
             page_table_df,
             page_table_stick_size,
             nullptr,
-            is_page_table_sharded ? page_table_buffer : nullptr);
+            is_page_table_sharded ? std::optional<TensorParamName>(PAGE_TABLE) : std::nullopt);  // c_9
+        flow("page_table", reader_dfbs, reader_dfbs);  // the reader fills it and reads its entries itself
     }
-    // c_10 (row-major Q staging) is only ever written/read when tilize_q is set. Spec mode
-    // requires a TILE-layout Q, so the full q_tiles allocation would waste PNHt*DHt tiles of
-    // L1 (176 KB at T=11); allocate a single tile so the CB still exists and is addressable.
-    add_cb(CBIndex::c_10, (spec_multi_pos ? 1 : q_tiles) * q_tile_size, q_df, q_tile_size,
-           &q_tile);  // tilized Q
+    if (tilize_q) {
+        // c_10, row-major Q staging: only ever written and read when tilize_q is set, so only created then
+        add_dfb("q_rm", q_tiles * q_tile_size, q_df, q_tile_size, &q_tile);
+        flow("q_rm", reader_dfbs, compute_dfbs);
+    }
 
-    // Scalar/identity CBs
+    // Scalar/identity DFBs
     const uint32_t col_identity_tile_size = full_tile.get_tile_size(scalar_df);
-    add_cb(CBIndex::c_11, scale_tiles * col_identity_tile_size, scalar_df, col_identity_tile_size, &full_tile);
-    add_cb(CBIndex::c_12, scale_tiles * scalar_tile_size, scalar_df, scalar_tile_size, &scalar_tile);
+    add_dfb(
+        "col_identity", scale_tiles * col_identity_tile_size, scalar_df, col_identity_tile_size, &full_tile);  // c_11
+    flow("col_identity", writer_dfbs, writer_dfbs);  // the writer generates it; no kernel reads it
+    add_dfb("zero_in", scale_tiles * scalar_tile_size, scalar_df, scalar_tile_size, &scalar_tile);  // c_12
+    flow("zero_in", writer_dfbs, compute_dfbs);
     if (sliding_window_size > 0) {
-        add_cb(CBIndex::c_13, qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);
+        add_dfb("sliding_window_mask_in", qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);  // c_13
+        flow("sliding_window_mask_in", writer_dfbs, compute_dfbs);
     }
     // Block padding mask (when block_size < TILE_HEIGHT, masks zero-padded rows in each K tile)
     if (has_block_padding) {
-        add_cb(CBIndex::c_14, qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);
+        add_dfb("block_pad_mask", qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);  // c_14
+        flow("block_pad_mask", writer_dfbs, compute_dfbs);
     }
 
-    // Intermediate CBs
-    add_cb(CBIndex::c_24, qk_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
-    add_cb(CBIndex::c_25, out_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
-    add_cb(CBIndex::c_26, out_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
-    add_cb(CBIndex::c_27, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_28, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_29, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_30, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_31, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_21, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_22, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_23, out_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
+    // Intermediate DFBs, compute's own (the statistics ones in the statistics format, the others in im_df)
+    for (const auto& [name, tiles, is_statistics] : std::initializer_list<std::tuple<const char*, uint32_t, bool>>{
+             {"qk_im", qk_tiles, false},                    // c_24
+             {"out_im", out_tiles, false},                  // c_25
+             {"out_accumulate_im", out_tiles, false},       // c_26
+             {"max_1", statistics_tiles, true},             // c_27
+             {"max_2", statistics_tiles, true},             // c_28
+             {"sum_1", statistics_tiles, true},             // c_29
+             {"sum_2", statistics_tiles, true},             // c_30
+             {"exp_max_diff", statistics_tiles, true},      // c_31
+             {"prev_sum_2", statistics_tiles, true},        // c_21
+             {"exp_max_diff_2", statistics_tiles, true},    // c_22
+             {"out_accumulate_im_2", out_tiles, false}}) {  // c_23
+        if (is_statistics) {
+            add_dfb(name, tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
+        } else {
+            add_dfb(name, tiles * im_tile_size, im_df, im_tile_size, &im_tile);
+        }
+        flow(name, compute_dfbs, compute_dfbs);
+    }
 
-    // Output CBs
-    add_cb(CBIndex::c_16, out_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_17, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
-    add_cb(CBIndex::c_18, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
+    // Output DFBs
+    // c_16 goes both ways: the writer fills it with a child's O for compute to combine (tree reduction), and compute
+    // fills it with this core's O for the writer to send to the parent. Both kernels produce and consume it, as with
+    // the circular buffer before, which takes a DFB bound more than once per core (allowed on Wormhole and Blackhole).
+    add_dfb("out_o", out_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // c_16
+    dfbs.back().advanced_options.allow_instance_multi_binding = true;
+    flow("out_o", writer_dfbs, compute_dfbs);
+    flow("out_o", compute_dfbs, writer_dfbs);
+    add_dfb("out_m", statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // c_17
+    flow("out_m", compute_dfbs, writer_dfbs);
+    add_dfb("out_l", statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // c_18
+    flow("out_l", compute_dfbs, writer_dfbs);
     if (intermed_output_tiles > 0) {
-        add_cb(CBIndex::c_19, intermed_output_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
+        // c_19: the children write their l, m, o into their parent's copy over the NoC; the writer reads them
+        add_dfb("intermed_out", intermed_output_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
+        flow("intermed_out", writer_dfbs, writer_dfbs);
     }
-    add_cb(
-        CBIndex::c_20,
+    add_dfb(
+        "out",
         out_tiles * out_tile_size,
         out_df,
         out_tile_size,
         &out_tile,
-        is_output_sharded ? out_buffer : nullptr);
+        is_output_sharded ? std::optional<TensorParamName>(OUT) : std::nullopt);  // c_20
+    flow("out", compute_dfbs, writer_dfbs);
 
     if (spec_multi_pos) {
-        // Every Q-shaped CB scales with PNHt == T here, so an otherwise legal (T,
+        // Every Q-shaped buffer scales with PNHt == T here, so an otherwise legal (T,
         // max_cores_per_head_batch) pair can exceed L1. Fail with the numbers and the two
         // knobs that fix it, instead of the generic "circular buffers grow to N B" error
         // raised later during program compile.
         uint64_t total_cb_bytes = 0;
-        for (const auto& cb : desc.cbs) {
-            total_cb_bytes += cb.total_size;
+        for (const auto& dfb : dfbs) {
+            total_cb_bytes += uint64_t{dfb.entry_size} * dfb.num_entries;
         }
         const uint64_t l1_budget =
             device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(HalMemType::L1);
@@ -779,15 +859,13 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const uint32_t scale_packed = std::bit_cast<uint32_t>(scale);
 
     // ========== Semaphores ==========
-    const uint32_t reducer_semaphore_id = 0;
-    const uint32_t output_semaphore_id = 1;
-    const uint32_t k_mcast_semaphore_id = 2;
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = reducer_semaphore_id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = output_semaphore_id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = k_mcast_semaphore_id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
+    // The kernels take them by name: the writer the reducer's and the output core's, the reader K's multicast
+    // semaphore. All start at 0, as before.
+    Group<SemaphoreSpec> semaphores = {
+        SemaphoreSpec{.unique_id = REDUCER_SEM, .target_nodes = active_cores},
+        SemaphoreSpec{.unique_id = OUTPUT_SEM, .target_nodes = active_cores},
+        SemaphoreSpec{.unique_id = K_MCAST_SEM, .target_nodes = active_cores},
+    };
 
     // If q is sharded, directly read in q_chunk_size_bytes if q is row major or tilized but with full tiles
     // If q is tilized and want to use tiny tiles, this is ignored since we need to skip bottom half of tiles
@@ -795,127 +873,152 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         q_tiles * (tilize_q ? num_q_heads * TILE_WIDTH * input_tensor_q.element_size() : q_tile_size);
     const uint32_t reuse_k = (tensor_args.v.has_value() ? 0 : 1);
 
-    // ========== Compile Time Arguments ==========
-    std::vector<uint32_t> reader_compile_time_args_common = {
-        B,
-        PNHt,
-        St,
-        DHt,
-        vDHt,
-        Sk_chunk_t,
-        num_active_cores,
-        static_cast<uint32_t>(is_q_sharded),
-        cur_pos_stick_size,
-        static_cast<uint32_t>(is_paged_attention),
-        num_kv_heads,
-        page_block_size_t,
-        Bkv,
-        q_heads_parallel_factor,
-        num_cores_per_head,
-        num_heads_per_core,
-        num_output_cores,
-        static_cast<uint32_t>(is_causal),
-        static_cast<uint32_t>(use_attention_mask),
-        static_cast<uint32_t>(use_attention_sink),
-        max_dynamic_chunk_size,
-        static_cast<uint32_t>(tilize_q),
-        reuse_k,
-        static_cast<uint32_t>(use_half_tile),
-        q_chunk_size_bytes,
-        static_cast<uint32_t>(is_cur_pos_tensor_sharded),
-        static_cast<uint32_t>(is_page_table_sharded),
-        full_tile.get_tile_size(q_df),
-        sliding_window_size,
-        original_block_size,
-        k_mcast_semaphore_id,
-        static_cast<uint32_t>(q_locally_available),
-        static_cast<uint32_t>(use_col_major_group_indexing),  // use_k_mcast
-        Bmask,
-        capacity_t,
-        spec_multi_pos_tiles,
+    // ========== Tensor Parameters ==========
+    // Each kernel reads a tensor through the binding of its name (tensor::<name>), which brings the tensor's
+    // accessor arguments and its address; the descriptor version passed both as compile-time and runtime arguments.
+    // A tensor that lives in a DFB's L1 (sharded Q read in place, sharded cur_pos, page table or output) is only
+    // borrowed by that DFB. Absent optional tensors aren't parameters; the kernels then get no binding of that name.
+    Group<TensorParameter> tensor_parameters;
+    Group<TensorBinding> reader_tensors;
+    Group<TensorBinding> writer_tensors;
+    ProgramRunArgs run_args;
+    auto add_tensor = [&](const TensorParamName& name, const Tensor& tensor, Group<TensorBinding>* bound_by) {
+        tensor_parameters.push_back(TensorParameter{.unique_id = name, .spec = tensor.tensor_spec()});
+        run_args.tensor_args.insert({name, TensorArgument{tensor.mesh_tensor()}});
+        if (bound_by != nullptr) {
+            bound_by->push_back(TensorBinding{.tensor_parameter_name = name, .accessor_name = *name});
+        }
     };
-    tt_metal::TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args_common);
-    tt_metal::TensorAccessorArgs(input_tensor_k.buffer()).append_to(reader_compile_time_args_common);
-    tt_metal::TensorAccessorArgs(input_tensor_v.buffer()).append_to(reader_compile_time_args_common);
-    tt_metal::TensorAccessorArgs(attn_mask ? attn_mask->buffer() : nullptr).append_to(reader_compile_time_args_common);
-    tt_metal::TensorAccessorArgs(cur_pos_tensor ? cur_pos_tensor->buffer() : nullptr)
-        .append_to(reader_compile_time_args_common);
-    tt_metal::TensorAccessorArgs(page_table_tensor ? page_table_tensor->buffer() : nullptr)
-        .append_to(reader_compile_time_args_common);
-    if (use_attention_sink) {
-        tt_metal::TensorAccessorArgs(*attention_sink->buffer()).append_to(reader_compile_time_args_common);
+    add_tensor(Q, input_tensor_q, q_locally_available ? nullptr : &reader_tensors);
+    add_tensor(K, input_tensor_k, &reader_tensors);
+    if (tensor_args.v.has_value()) {
+        // The caller's V itself, not the copy in input_tensor_v: the framework finds a tensor argument by identity
+        add_tensor(V, tensor_args.v.value(), &reader_tensors);
     } else {
-        tt_metal::TensorAccessorArgs(static_cast<const Buffer*>(nullptr)).append_to(reader_compile_time_args_common);
+        // MLA: V is part of K. The reader still takes a V accessor (the descriptor version passed K's buffer as V's),
+        // so K is bound a second time under the name v.
+        reader_tensors.push_back(TensorBinding{.tensor_parameter_name = K, .accessor_name = "v"});
     }
+    if (use_cur_pos_tensor) {
+        add_tensor(CUR_POS, cur_pos_tensor.value(), is_cur_pos_tensor_sharded ? nullptr : &reader_tensors);
+    }
+    if (is_paged_attention) {
+        add_tensor(PAGE_TABLE, page_table_tensor.value(), is_page_table_sharded ? nullptr : &reader_tensors);
+    }
+    if (use_attention_mask) {
+        add_tensor(ATTN_MASK, attn_mask.value(), &reader_tensors);
+    }
+    if (use_attention_sink) {
+        add_tensor(ATTENTION_SINK, attention_sink.value(), &reader_tensors);
+    }
+    add_tensor(OUT, output_tensor, is_output_sharded ? nullptr : &writer_tensors);
 
-    std::vector<uint32_t> writer_compile_time_args_common = {
-        PNHt,
-        St,
-        vDHt,
-        Sk_chunk_t,
-        packed_identity_scalar,
-        num_cores_per_batch,
-        num_active_cores,
-        reducer_semaphore_id,
-        output_semaphore_id,
-        static_cast<uint32_t>(is_output_sharded),
-        num_q_heads,
-        num_kv_heads,
-        num_cores_per_head,
-        num_heads_per_core,
-        num_reducer_cores,
-        num_output_cores,
-        output_tensor.element_size(),
-        static_cast<uint32_t>(is_causal),
-        max_dynamic_chunk_size,
-        q_heads_parallel_factor,
-        sliding_window_size,
-        original_block_size,
-        spec_multi_pos_tiles,
+    // ========== Compile Time Arguments ==========
+    // The descriptor version's compile-time arguments, by the names of the kernels' variables. The semaphore ids
+    // and the tensor accessor arguments are gone: they come with the semaphore and tensor bindings.
+    KernelSpec::CompileTimeArgs reader_compile_time_args = {
+        {"B", B},
+        {"PNHt", PNHt},
+        {"St", St},
+        {"DHt", DHt},
+        {"vDHt", vDHt},
+        {"Sk_chunk_t", Sk_chunk_t},
+        {"num_cores", num_active_cores},
+        {"is_q_sharded", static_cast<uint32_t>(is_q_sharded)},
+        {"index_stick_size_B", cur_pos_stick_size},
+        {"is_paged_attention", static_cast<uint32_t>(is_paged_attention)},
+        {"num_kv_heads", num_kv_heads},
+        {"block_size_t", page_block_size_t},
+        {"Bkv", Bkv},
+        {"q_heads_parallel_factor", q_heads_parallel_factor},
+        {"num_cores_per_head", num_cores_per_head},
+        {"num_heads_per_core", num_heads_per_core},
+        {"num_output_cores", num_output_cores},
+        {"is_causal", static_cast<uint32_t>(is_causal)},
+        {"use_attention_mask", static_cast<uint32_t>(use_attention_mask)},
+        {"use_attention_sink", static_cast<uint32_t>(use_attention_sink)},
+        {"max_dynamic_chunk_size", max_dynamic_chunk_size},
+        {"tilize_q", static_cast<uint32_t>(tilize_q)},
+        {"reuse_k", reuse_k},
+        {"use_half_tile", static_cast<uint32_t>(use_half_tile)},
+        {"q_chunk_size_bytes", q_chunk_size_bytes},
+        {"is_cur_pos_tensor_sharded", static_cast<uint32_t>(is_cur_pos_tensor_sharded)},
+        {"is_page_table_sharded", static_cast<uint32_t>(is_page_table_sharded)},
+        {"q_page_size_bytes", full_tile.get_tile_size(q_df)},
+        {"sliding_window_size", sliding_window_size},
+        {"original_block_size", original_block_size},
+        {"q_locally_available", static_cast<uint32_t>(q_locally_available)},
+        {"use_k_mcast", static_cast<uint32_t>(use_col_major_group_indexing)},
+        {"Bmask", Bmask},
+        {"capacity_t", capacity_t},
+        {"spec_multi_pos_T", spec_multi_pos_tiles},
     };
-    tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args_common);
 
-    std::vector<uint32_t> compute_compile_time_args_common = {
-        St,
-        DHt,
-        vDHt,
-        PNHt,
-        Sk_chunk_t,
-        qk_in0_block_w,
-        qk_out_subblock_w,
-        qk_out_subblock_h,
-        qk_in0_num_subblocks,
-        qk_in1_num_subblocks,
-        out_in0_block_w,
-        out_out_subblock_w,
-        out_out_subblock_h,
-        out_in0_num_subblocks,
-        out_in1_num_subblocks,
-        num_cores_per_head,
-        num_heads_per_core,
-        static_cast<uint32_t>(is_causal),
-        static_cast<uint32_t>(use_attention_mask),
-        static_cast<uint32_t>(use_attention_sink),
-        max_dynamic_chunk_size,
-        static_cast<uint32_t>(tilize_q),
-        q_heads_parallel_factor,
-        static_cast<uint32_t>(use_half_tile),
-        scale_packed,
-        sliding_window_size,
-        original_block_size,
-        spec_multi_pos_tiles,
+    KernelSpec::CompileTimeArgs writer_compile_time_args = {
+        {"PNHt", PNHt},
+        {"St", St},
+        {"vDHt", vDHt},
+        {"Sk_chunk_t", Sk_chunk_t},
+        {"identity_scalar_packed", packed_identity_scalar},
+        {"num_cores_per_batch", num_cores_per_batch},
+        {"num_cores", num_active_cores},
+        {"is_out_sharded", static_cast<uint32_t>(is_output_sharded)},
+        {"num_q_heads", num_q_heads},
+        {"num_kv_heads", num_kv_heads},
+        {"num_cores_per_head", num_cores_per_head},
+        {"num_heads_per_core", num_heads_per_core},
+        {"num_reducer_cores", num_reducer_cores},
+        {"num_output_cores", num_output_cores},
+        {"ELEMENT_SIZE", static_cast<uint32_t>(output_tensor.element_size())},
+        {"is_causal", static_cast<uint32_t>(is_causal)},
+        {"max_dynamic_chunk_size", max_dynamic_chunk_size},
+        {"q_heads_parallel_factor", q_heads_parallel_factor},
+        {"sliding_window_size", sliding_window_size},
+        {"original_block_size", original_block_size},
+        {"spec_multi_pos_T", spec_multi_pos_tiles},
+    };
+
+    KernelSpec::CompileTimeArgs compute_compile_time_args = {
+        {"St", St},
+        {"DHt", DHt},
+        {"vDHt", vDHt},
+        {"Sq_chunk_t", PNHt},
+        {"Sk_chunk_t", Sk_chunk_t},
+        {"qk_in0_block_w", qk_in0_block_w},
+        {"qk_subblock_w", qk_out_subblock_w},
+        {"qk_subblock_h", qk_out_subblock_h},
+        {"qk_in0_num_subblocks", qk_in0_num_subblocks},
+        {"qk_in1_num_subblocks", qk_in1_num_subblocks},
+        {"out_in0_block_w", out_in0_block_w},
+        {"out_subblock_w", out_out_subblock_w},
+        {"out_subblock_h", out_out_subblock_h},
+        {"out_in0_num_subblocks", out_in0_num_subblocks},
+        {"out_in1_num_subblocks", out_in1_num_subblocks},
+        {"num_cores_per_head", num_cores_per_head},
+        {"num_heads_per_core", num_heads_per_core},
+        {"is_causal", static_cast<uint32_t>(is_causal)},
+        {"use_attention_mask", static_cast<uint32_t>(use_attention_mask)},
+        {"use_attention_sink", static_cast<uint32_t>(use_attention_sink)},
+        {"max_dynamic_chunk_size", max_dynamic_chunk_size},
+        {"tilize_q", static_cast<uint32_t>(tilize_q)},
+        {"q_heads_parallel_factor", q_heads_parallel_factor},
+        {"use_half_tile", static_cast<uint32_t>(use_half_tile)},
+        {"scale_fp32", scale_packed},
+        {"sliding_window_size", sliding_window_size},
+        {"original_block_size", original_block_size},
+        {"spec_multi_pos_T", spec_multi_pos_tiles},
     };
 
     // ========== Compute Defines ==========
-    std::map<std::string, std::string> compute_defines;
-    compute_defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
-    compute_defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    compute_defines.emplace("EXP_APPROX_MODE", std::to_string(exp_approx_mode));
+    compute_defines.emplace("DHT_GRANULARITY", std::to_string(dht_granularity));
 
     if (Sk_chunk_t > 0) {
         auto add_granularity = [&](const char* name, uint32_t value) {
             uint32_t log2_val = static_cast<uint32_t>(std::log2(value));
             TT_FATAL(value == (1u << log2_val), "{} ({}) must be power of 2", name, value);
-            compute_defines[name] = std::to_string(value);
+            compute_defines.emplace(name, std::to_string(value));
         };
         add_granularity("SUB_EXP_GRANULARITY", std::min(Sk_chunk_t, dst_size));
         // Preserve the shape validation even though no kernel consumes this granularity define.
@@ -926,66 +1029,127 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             mul_bcast_granularity);
         add_granularity("STATS_GRANULARITY", std::min(Sk_chunk_t, dst_size));
     } else {
-        compute_defines["DYNAMIC_CHUNK_SIZE"] = "1";
+        compute_defines.emplace("DYNAMIC_CHUNK_SIZE", "1");
     }
 
-    KernelDescriptor::Defines compute_defines_vec;
-    compute_defines_vec.reserve(compute_defines.size());
-    for (auto& [k, v] : compute_defines) {
-        compute_defines_vec.emplace_back(k, v);
-    }
-
-    // ========== Kernel Creation ==========
-    const std::string kernel_path = "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/";
-
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = kernel_path + "dataflow/reader_decode_all.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = core_grid;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args_common);
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = kernel_path + "dataflow/writer_decode_all.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = core_grid;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args_common);
-    writer_desc.config = WriterConfigDescriptor{};
-
+    KernelSpec::CompilerOptions::Defines dataflow_defines;
     if (spec_packed) {
         // Defines (not compile-time args) so the unpacked kernels build exactly as before.
-        const KernelDescriptor::Defines pack_defines = {
-            {"SPEC_PACK_HEADS", std::to_string(spec_pack_heads)},
-            {"SPEC_PACK_STRIDE", std::to_string(spec_pack_stride)},
-        };
-        reader_desc.defines = pack_defines;
-        writer_desc.defines = pack_defines;
+        dataflow_defines.emplace("SPEC_PACK_HEADS", std::to_string(spec_pack_heads));
+        dataflow_defines.emplace("SPEC_PACK_STRIDE", std::to_string(spec_pack_stride));
     }
 
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = kernel_path + "compute/sdpa_flash_decode.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = core_grid;
-    compute_desc.compile_time_args = std::move(compute_compile_time_args_common);
-    compute_desc.defines = std::move(compute_defines_vec);
-    compute_desc.config = ComputeConfigDescriptor{
+    // ========== Compute Hardware Configuration ==========
+    // The descriptor version's compute config (fidelity, fp32 dest, dst sync, approximate SFPU). With fp32 dest,
+    // Metal 2.0 wants the unpack mode of every Float32 DFB compute reads; the descriptor version left all of them at
+    // the default, unpacking to the source registers.
+    auto compute_hw = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .packer_l1_acc = packer_l1_acc,
+        .dst_full_sync_en = dst_full_sync_en,
+    });
+    if (fp32_dest_acc_en) {
+        for (const auto& binding : compute_dfbs) {
+            for (const auto& dfb : dfbs) {
+                if (dfb.unique_id == binding.dfb_spec_name && binding.endpoint_type == DFBEndpointType::CONSUMER &&
+                    dfb.data_format_metadata == tt::DataFormat::Float32) {
+                    compute_hw.unpack_modes.emplace(dfb.unique_id, tt::tt_metal::UnpackMode::UnpackToSrc);
+                }
+            }
+        }
+    }
+
+    // ========== Kernel Specs ==========
+    const std::string kernel_path = "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/";
+
+    // The runtime arguments, by the names of the kernels' variables; the lists of core coordinates that followed
+    // them are array arguments of a fixed length now.
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = std::filesystem::path(kernel_path + "dataflow/reader_decode_all.cpp"),
+        .compiler_options = {.defines = dataflow_defines},
+        .dfb_bindings = std::move(reader_dfbs),
+        .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = K_MCAST_SEM, .accessor_name = "k_mcast"}},
+        .tensor_bindings = std::move(reader_tensors),
+        .compile_time_args = std::move(reader_compile_time_args),
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"page_table_page_size",
+                  "is_output_core",
+                  "cur_head_group",
+                  "cur_batch",
+                  "core_num_in_reduce",
+                  "cur_pos_arg",
+                  "do_k_mcast",
+                  "mcast_x",
+                  "mcast_y0",
+                  "mcast_y1",
+                  "num_dests"},
+             .runtime_array_args =
+                 {ArrayArgDecl{.name = "all_output_noc_x", .size = num_output_cores},
+                  ArrayArgDecl{.name = "all_output_noc_y", .size = num_output_cores}}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    // ========== Buffer Bindings for Runtime Args ==========
-    // Every buffer address is passed as a Buffer* so it is auto-registered as a BufferBinding and
-    // re-patched on the fast cache-hit path (apply_resolved_bindings) instead of being baked as a
-    // raw uint32 that goes stale.  Optional buffers pass a nullptr Buffer* when absent, which
-    // emplace_runtime_args() emits as 0u with no binding — keeping the arg slot stable without
-    // invalidating the fast path.  cur_pos_buffer / page_table_buffer are already the right
-    // nullptr-when-absent Buffer* pointers computed above.
-    Buffer* attn_mask_buffer = use_attention_mask ? attn_mask.value().buffer() : nullptr;
-    Buffer* attention_sink_buffer = use_attention_sink ? attention_sink.value().buffer() : nullptr;
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(kernel_path + "dataflow/writer_decode_all.cpp"),
+        .compiler_options = {.defines = dataflow_defines},
+        .dfb_bindings = std::move(writer_dfbs),
+        .semaphore_bindings =
+            {SemaphoreBinding{.semaphore_spec_name = REDUCER_SEM, .accessor_name = "reducer"},
+             SemaphoreBinding{.semaphore_spec_name = OUTPUT_SEM, .accessor_name = "output"}},
+        .tensor_bindings = std::move(writer_tensors),
+        .compile_time_args = std::move(writer_compile_time_args),
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"do_output",
+                  "cur_head_group",
+                  "cur_batch",
+                  "core_num_in_reduce",
+                  "cur_pos_arg",
+                  "is_tree_root",
+                  "parent_core_in_group",
+                  "send_at_round"},
+             .runtime_array_args =
+                 {ArrayArgDecl{.name = "children_per_round", .size = MAX_TREE_REDUCTION_ROUNDS},
+                  ArrayArgDecl{.name = "reduction_group_core_xs", .size = num_cores_per_head},
+                  ArrayArgDecl{.name = "reduction_group_core_ys", .size = num_cores_per_head},
+                  ArrayArgDecl{.name = "all_reducer_noc_x", .size = num_reducer_cores},
+                  ArrayArgDecl{.name = "all_reducer_noc_y", .size = num_reducer_cores},
+                  ArrayArgDecl{.name = "all_output_noc_x", .size = num_output_cores},
+                  ArrayArgDecl{.name = "all_output_noc_y", .size = num_output_cores}}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(kernel_path + "compute/sdpa_flash_decode.cpp"),
+        // Legacy compute kernels were built with O3; Metal 2.0 defaults to O2
+        .compiler_options = {.defines = std::move(compute_defines), .opt_level = tt::tt_metal::KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfbs),
+        .compile_time_args = std::move(compute_compile_time_args),
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"do_reduce",
+                  "cur_batch",
+                  "core_num_in_reduce",
+                  "cur_pos_arg",
+                  "is_tree_root",
+                  "parent_core_in_group"},
+             .runtime_array_args = {ArrayArgDecl{.name = "children_per_round", .size = MAX_TREE_REDUCTION_ROUNDS}}},
+        .hw_config = std::move(compute_hw),
+    };
 
     // ========== Runtime Arguments ==========
+    // The values are those of the descriptor version; the buffer addresses among them are now the tensor bindings.
+    // Every one is a function of hashed attributes: cur_pos comes from the cur_pos tensor (UINT32_MAX here, the
+    // position is read on the device) or from the hashed cur_pos vector, so a program cache hit only rebinds tensors.
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (uint32_t i = 0; i < num_active_cores; ++i) {
         CoreCoord core = core_group[i];
         bool do_k_mcast = false;
@@ -1021,6 +1185,8 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
 
         // Compute tree reduction parameters for this core
         TreeReductionParams tree_params = get_tree_reduction_params(core_num_in_reduce, num_cores_per_head);
+        const std::vector<uint32_t> children_per_round(
+            std::begin(tree_params.children_per_round), std::end(tree_params.children_per_round));
 
         log_debug(tt::LogOp, "---- core_id: {}, coord: {} ----", i, core);
         log_debug(tt::LogOp, "do_reduce: {}", do_reduce);
@@ -1049,121 +1215,78 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             reduction_group_base_idx = (cur_batch * num_cores_per_batch) + (cur_head * num_cores_per_head);
         }
         log_debug(tt::LogOp, "reduction_group_base_idx: {}", reduction_group_base_idx);
+
         // reader runtime args
-        // All buffer addresses (mandatory q/k/v and optional pos/page_table/attn_mask/sink) are
-        // passed as Buffer* so every one is re-patched on the fast cache-hit path.  An earlier
-        // revision bound only the mandatory buffers and left the optional addresses as raw uint32;
-        // that triggered the fast path (which skips create_descriptor()) while leaving the optional
-        // addresses stale — test_sdpa_decode_paged_attention exposed this.  Binding ALL of them
-        // keeps every address live.  The remaining scalar args (cur_pos, core/head assignment, tree
-        // params) are all functions of hashed attributes, so none can go stale on a hit: when
-        // cur_pos comes from cur_pos_tensor the scalar is a constant UINT32_MAX and the position is
-        // read on-device; when it comes from the cur_pos vector that vector is hashed, so a new
-        // position is a cache miss that rebuilds the descriptor.  An absent optional passes a
-        // nullptr Buffer* (emitted as 0u, no binding).
-        KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.push_back(q_buffer);
-        reader_rt_args.push_back(k_buffer);
-        reader_rt_args.push_back(v_buffer);
-        reader_rt_args.push_back(cur_pos_buffer);
-        reader_rt_args.push_back(page_table_buffer);
-        reader_rt_args.push_back(attn_mask_buffer);
-        reader_rt_args.push_back(attention_sink_buffer);
-        reader_rt_args.push_back(page_table_stick_size);
-        reader_rt_args.push_back(static_cast<uint32_t>(do_output));
-        reader_rt_args.push_back(cur_head);
-        reader_rt_args.push_back(cur_batch);
-        reader_rt_args.push_back(core_num_in_reduce);
-        reader_rt_args.push_back(cur_pos);
-        reader_rt_args.push_back(static_cast<uint32_t>(do_k_mcast));
-        reader_rt_args.push_back(mcast_x);
-        reader_rt_args.push_back(mcast_y0);
-        reader_rt_args.push_back(mcast_y1);
-        reader_rt_args.push_back(num_dests);
-        reader_rt_args.append(output_core_physical_xs);
-        reader_rt_args.append(output_core_physical_ys);
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"page_table_page_size", page_table_stick_size},
+             {"is_output_core", static_cast<uint32_t>(do_output)},
+             {"cur_head_group", cur_head},
+             {"cur_batch", cur_batch},
+             {"core_num_in_reduce", core_num_in_reduce},
+             {"cur_pos_arg", cur_pos},
+             {"do_k_mcast", static_cast<uint32_t>(do_k_mcast)},
+             {"mcast_x", mcast_x},
+             {"mcast_y0", mcast_y0},
+             {"mcast_y1", mcast_y1},
+             {"num_dests", num_dests}});
+        reader_run_args.runtime_array_arg_values["all_output_noc_x"][core] = output_core_physical_xs;
+        reader_run_args.runtime_array_arg_values["all_output_noc_y"][core] = output_core_physical_ys;
 
         // writer runtime args (do_reduce is NOT included — writer doesn't use it)
-        // The output address is passed as Buffer* (BufferBinding) so it is re-patched on the fast
-        // cache-hit path.  cur_pos and tree_params are functions of hashed attributes (see the
-        // reader note above), so they never go stale on a hit.
-        KernelDescriptor::RTArgList writer_rt_args;
-        writer_rt_args.push_back(out_buffer);
-        writer_rt_args.push_back(static_cast<uint32_t>(do_output));
-        writer_rt_args.push_back(cur_head);
-        writer_rt_args.push_back(cur_batch);
-        writer_rt_args.push_back(core_num_in_reduce);
-        writer_rt_args.push_back(cur_pos);
-        // Tree reduction parameters
-        writer_rt_args.push_back(tree_params.is_root ? 1u : 0u);
-        writer_rt_args.push_back(tree_params.parent_core_in_group);
-        writer_rt_args.push_back(tree_params.send_at_round);
-        // Add children_per_round array (MAX_TREE_REDUCTION_ROUNDS elements)
-        for (uint32_t children : tree_params.children_per_round) {
-            writer_rt_args.push_back(children);
-        }
-        for (uint32_t c = 0; c < num_cores_per_head; ++c) {
-            writer_rt_args.push_back(reduction_group_core_xs[reduction_group_base_idx + c]);
-        }
-        // Then add the y coordinates for all cores in this reduction group
-        for (uint32_t c = 0; c < num_cores_per_head; ++c) {
-            writer_rt_args.push_back(reduction_group_core_ys[reduction_group_base_idx + c]);
-        }
-        writer_rt_args.append(reduce_core_physical_xs);
-        writer_rt_args.append(reduce_core_physical_ys);
-        writer_rt_args.append(output_core_physical_xs);
-        writer_rt_args.append(output_core_physical_ys);
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"do_output", static_cast<uint32_t>(do_output)},
+             {"cur_head_group", cur_head},
+             {"cur_batch", cur_batch},
+             {"core_num_in_reduce", core_num_in_reduce},
+             {"cur_pos_arg", cur_pos},
+             // Tree reduction parameters
+             {"is_tree_root", tree_params.is_root ? 1u : 0u},
+             {"parent_core_in_group", tree_params.parent_core_in_group},
+             {"send_at_round", tree_params.send_at_round}});
+        auto& writer_arrays = writer_run_args.runtime_array_arg_values;
+        writer_arrays["children_per_round"][core] = children_per_round;
+        // The physical coordinates of the cores in this reduction group, then those of all reducer and output cores
+        writer_arrays["reduction_group_core_xs"][core] = std::vector<uint32_t>(
+            reduction_group_core_xs.begin() + reduction_group_base_idx,
+            reduction_group_core_xs.begin() + reduction_group_base_idx + num_cores_per_head);
+        writer_arrays["reduction_group_core_ys"][core] = std::vector<uint32_t>(
+            reduction_group_core_ys.begin() + reduction_group_base_idx,
+            reduction_group_core_ys.begin() + reduction_group_base_idx + num_cores_per_head);
+        writer_arrays["all_reducer_noc_x"][core] = reduce_core_physical_xs;
+        writer_arrays["all_reducer_noc_y"][core] = reduce_core_physical_ys;
+        writer_arrays["all_output_noc_x"][core] = output_core_physical_xs;
+        writer_arrays["all_output_noc_y"][core] = output_core_physical_ys;
 
         // compute runtime args
-        KernelDescriptor::RTArgList compute_rt_args;
-        compute_rt_args.push_back(static_cast<uint32_t>(do_reduce));
-        compute_rt_args.push_back(cur_batch);
-        compute_rt_args.push_back(core_num_in_reduce);
-        compute_rt_args.push_back(cur_pos);
-        // Tree reduction parameters for compute
-        compute_rt_args.push_back(tree_params.is_root ? 1u : 0u);
-        compute_rt_args.push_back(tree_params.parent_core_in_group);
-        // Add children_per_round array for compute
-        for (uint32_t children : tree_params.children_per_round) {
-            compute_rt_args.push_back(children);
-        }
-        reader_desc.emplace_runtime_args(core, reader_rt_args);
-        writer_desc.emplace_runtime_args(core, writer_rt_args);
-        compute_desc.emplace_runtime_args(core, compute_rt_args);
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
+            core,
+            {{"do_reduce", static_cast<uint32_t>(do_reduce)},
+             {"cur_batch", cur_batch},
+             {"core_num_in_reduce", core_num_in_reduce},
+             {"cur_pos_arg", cur_pos},
+             // Tree reduction parameters for compute
+             {"is_tree_root", tree_params.is_root ? 1u : 0u},
+             {"parent_core_in_group", tree_params.parent_core_in_group}});
+        compute_run_args.runtime_array_arg_values["children_per_round"][core] = children_per_round;
     }
-    if (num_active_cores < num_cores_available) {
-        log_debug(tt::LogOp, "idle cores {}", core_group_idle.size());
-        // Set the rest of the cores to idle
-        for (auto core : core_group_idle) {
-            log_debug(tt::LogOp, "Setting core {} to idle", core);
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
 
-            // Reader runtime args
-            // Base args (18): includes K-mcast args [do_k_mcast, mcast_x, mcast_y0, mcast_y1, num_dests]
-            KernelDescriptor::CoreRuntimeArgs reader_rt_args(18, 0);
+    ProgramSpec spec{
+        .name = "sdpa_decode",
+        .kernels = {std::move(reader), std::move(writer), std::move(compute)},
+        .dataflow_buffers = std::move(dfbs),
+        .semaphores = std::move(semaphores),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units = {WorkUnitSpec{
+            .name = "sdpa_decode", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = active_cores}},
+    };
 
-            // Writer runtime args - need to match the size with tree reduction params
-            // Base args (6) + tree params (3) + children_per_round (MAX_TREE_REDUCTION_ROUNDS) + group coords
-            // (2*num_cores_per_head)
-            // + reducer coords + output coords
-            KernelDescriptor::CoreRuntimeArgs writer_rt_args(
-                6 + 3 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head), 0);
-
-            // Compute runtime args - 65 indicates idle core
-            // Base args (4) + tree params (2) + children_per_round (MAX_TREE_REDUCTION_ROUNDS)
-            KernelDescriptor::CoreRuntimeArgs compute_rt_args(4 + 2 + MAX_TREE_REDUCTION_ROUNDS, 0);
-            compute_rt_args[0] = 65;  // Idle marker
-
-            reader_desc.runtime_args.emplace_back(core, std::move(reader_rt_args));
-            writer_desc.runtime_args.emplace_back(core, std::move(writer_rt_args));
-            compute_desc.runtime_args.emplace_back(core, std::move(compute_rt_args));
-        }
-    }
-
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

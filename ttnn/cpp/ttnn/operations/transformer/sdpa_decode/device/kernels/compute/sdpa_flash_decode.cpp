@@ -24,7 +24,9 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tilize.h"
 #include "api/compute/pack_untilize.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
+#include "ttnn/operations/transformer/sdpa_decode/device/kernels/metal2_bindings.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/kernel_lib/untilize_helpers.hpp"
@@ -42,44 +44,44 @@ void kernel_main() {
     // Compile time arguments
 
     // Input dimensions in tiles
-    constexpr uint32_t St = get_compile_time_arg_val(0);
-    constexpr uint32_t DHt = get_compile_time_arg_val(1);
-    constexpr uint32_t vDHt = get_compile_time_arg_val(2);
-    constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(3);
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(4);
+    constexpr uint32_t St = get_arg(args::St);
+    constexpr uint32_t DHt = get_arg(args::DHt);
+    constexpr uint32_t vDHt = get_arg(args::vDHt);
+    constexpr uint32_t Sq_chunk_t = get_arg(args::Sq_chunk_t);
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);
 
     // Matmul configs
-    constexpr uint32_t qk_in0_block_w = get_compile_time_arg_val(5);
-    constexpr uint32_t qk_subblock_w = get_compile_time_arg_val(6);
-    constexpr uint32_t qk_subblock_h = get_compile_time_arg_val(7);
-    constexpr uint32_t qk_in0_num_subblocks = get_compile_time_arg_val(8);
-    constexpr uint32_t qk_in1_num_subblocks = get_compile_time_arg_val(9);
+    constexpr uint32_t qk_in0_block_w = get_arg(args::qk_in0_block_w);
+    constexpr uint32_t qk_subblock_w = get_arg(args::qk_subblock_w);
+    constexpr uint32_t qk_subblock_h = get_arg(args::qk_subblock_h);
+    constexpr uint32_t qk_in0_num_subblocks = get_arg(args::qk_in0_num_subblocks);
+    constexpr uint32_t qk_in1_num_subblocks = get_arg(args::qk_in1_num_subblocks);
 
-    constexpr uint32_t out_in0_block_w = get_compile_time_arg_val(10);
-    constexpr uint32_t out_subblock_w = get_compile_time_arg_val(11);
-    constexpr uint32_t out_subblock_h = get_compile_time_arg_val(12);
-    constexpr uint32_t out_in0_num_subblocks = get_compile_time_arg_val(13);
-    constexpr uint32_t out_in1_num_subblocks = get_compile_time_arg_val(14);
+    constexpr uint32_t out_in0_block_w = get_arg(args::out_in0_block_w);
+    constexpr uint32_t out_subblock_w = get_arg(args::out_subblock_w);
+    constexpr uint32_t out_subblock_h = get_arg(args::out_subblock_h);
+    constexpr uint32_t out_in0_num_subblocks = get_arg(args::out_in0_num_subblocks);
+    constexpr uint32_t out_in1_num_subblocks = get_arg(args::out_in1_num_subblocks);
 
-    constexpr uint32_t num_cores_per_head = get_compile_time_arg_val(15);
-    constexpr uint32_t num_heads_per_core = get_compile_time_arg_val(16);
+    constexpr uint32_t num_cores_per_head = get_arg(args::num_cores_per_head);
+    constexpr uint32_t num_heads_per_core = get_arg(args::num_heads_per_core);
 
     // Attention-specific parameters
-    constexpr bool is_causal = get_compile_time_arg_val(17) == 1;
-    constexpr bool use_attention_mask = get_compile_time_arg_val(18) == 1;
-    constexpr bool use_attention_sink = get_compile_time_arg_val(19) == 1;
-    constexpr uint32_t max_dynamic_chunk_size = get_compile_time_arg_val(20);
-    constexpr bool tilize_q = get_compile_time_arg_val(21) == 1;
-    constexpr uint32_t q_heads_parallel_factor = get_compile_time_arg_val(22);
-    constexpr bool use_half_tile = get_compile_time_arg_val(23);
-    constexpr uint32_t scale_fp32 = get_compile_time_arg_val(24);
-    constexpr uint32_t sliding_window_size = get_compile_time_arg_val(25);
-    constexpr uint32_t original_block_size = get_compile_time_arg_val(26);
+    constexpr bool is_causal = get_arg(args::is_causal) == 1;
+    constexpr bool use_attention_mask = get_arg(args::use_attention_mask) == 1;
+    constexpr bool use_attention_sink = get_arg(args::use_attention_sink) == 1;
+    constexpr uint32_t max_dynamic_chunk_size = get_arg(args::max_dynamic_chunk_size);
+    constexpr bool tilize_q = get_arg(args::tilize_q) == 1;
+    constexpr uint32_t q_heads_parallel_factor = get_arg(args::q_heads_parallel_factor);
+    constexpr bool use_half_tile = get_arg(args::use_half_tile);
+    constexpr uint32_t scale_fp32 = get_arg(args::scale_fp32);
+    constexpr uint32_t sliding_window_size = get_arg(args::sliding_window_size);
+    constexpr uint32_t original_block_size = get_arg(args::original_block_size);
     constexpr bool has_block_padding = original_block_size > 0 && original_block_size < 32;
     // Speculative multi-position mode: Tg candidates per batch row (Sq_chunk_t == PNHt == Tg),
     // each row-tile carrying its own causal bound from this row's group of Tg entries in the
     // [B*Tg] cur_pos vector (group base = cur_batch*Tg). 0 = off.
-    constexpr uint32_t spec_multi_pos_T = get_compile_time_arg_val(27);
+    constexpr uint32_t spec_multi_pos_T = get_arg(args::spec_multi_pos_T);
     constexpr bool spec_multi_pos = spec_multi_pos_T > 0;
 
     // get_workload_for_core assigns at most one chunk per participating core when
@@ -91,50 +93,49 @@ void kernel_main() {
     constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;
     constexpr bool untilize_output = tilize_q;
 
-    // CB index definitions
-    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
-    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
-    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
-    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
-    constexpr uint32_t cb_sliding_window_mask_in = tt::CBIndex::c_13;  // Separate buffer for sliding window mask
-    constexpr uint32_t cb_block_pad_mask = tt::CBIndex::c_14;          // Block padding mask (block_size < TILE_HEIGHT)
-    constexpr uint32_t cb_attention_sink = tt::CBIndex::c_4;
-    constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
-    constexpr uint32_t cb_m_in = tt::CBIndex::c_6;
-    constexpr uint32_t cb_l_in = tt::CBIndex::c_7;
-    constexpr uint32_t cb_q_rm = tt::CBIndex::c_10;
-    constexpr uint32_t cb_zero_in = tt::CBIndex::c_12;
-    // #44366: compute reads cur_pos from c_15 (writer reads from c_8) — see reader_decode_all.cpp.
-    constexpr uint32_t cb_cur_pos = tt::CBIndex::c_15;
+    // Dataflow buffer indices, from the bindings of these names (Metal 2.0)
+    constexpr uint32_t cb_q_in = SDPA_DFB(q_in);
+    constexpr uint32_t cb_k_in = SDPA_DFB(k_in);
+    constexpr uint32_t cb_v_in = SDPA_DFB(v_in);
+    constexpr uint32_t cb_mask_in = SDPA_DFB(mask_in);
+    constexpr uint32_t cb_sliding_window_mask_in = SDPA_DFB(sliding_window_mask_in);  // Separate sliding window mask
+    constexpr uint32_t cb_block_pad_mask = SDPA_DFB(block_pad_mask);  // Block padding mask (block_size < TILE_HEIGHT)
+    constexpr uint32_t cb_attention_sink = SDPA_DFB(attention_sink);
+    constexpr uint32_t cb_identity_scale_in = SDPA_DFB(identity_scale_in);
+    constexpr uint32_t cb_m_in = SDPA_DFB(m_in);
+    constexpr uint32_t cb_l_in = SDPA_DFB(l_in);
+    constexpr uint32_t cb_q_rm = SDPA_DFB(q_rm);
+    constexpr uint32_t cb_zero_in = SDPA_DFB(zero_in);
+    // #44366: compute reads cur_pos from compute_cur_pos (the writer from writer_cur_pos) — see reader_decode_all.cpp.
+    constexpr uint32_t cb_cur_pos = SDPA_DFB(compute_cur_pos);
 
-    constexpr uint32_t cb_qk_im = tt::CBIndex::c_24;
-    constexpr uint32_t cb_out_im = tt::CBIndex::c_25;
-    constexpr uint32_t cb_out_accumulate_im = tt::CBIndex::c_26;
-    constexpr uint32_t cb_max_1 = tt::CBIndex::c_27;
-    constexpr uint32_t cb_max_2 = tt::CBIndex::c_28;
-    constexpr uint32_t cb_sum_1 = tt::CBIndex::c_29;
-    constexpr uint32_t cb_sum_2 = tt::CBIndex::c_30;
-    constexpr uint32_t cb_exp_max_diff = tt::CBIndex::c_31;
-    constexpr uint32_t cb_prev_sum_2 = tt::CBIndex::c_21;
-    constexpr uint32_t cb_exp_max_diff_2 = tt::CBIndex::c_22;
-    constexpr uint32_t cb_out_accumulate_im_2 = tt::CBIndex::c_23;
+    constexpr uint32_t cb_qk_im = SDPA_DFB(qk_im);
+    constexpr uint32_t cb_out_im = SDPA_DFB(out_im);
+    constexpr uint32_t cb_out_accumulate_im = SDPA_DFB(out_accumulate_im);
+    constexpr uint32_t cb_max_1 = SDPA_DFB(max_1);
+    constexpr uint32_t cb_max_2 = SDPA_DFB(max_2);
+    constexpr uint32_t cb_sum_1 = SDPA_DFB(sum_1);
+    constexpr uint32_t cb_sum_2 = SDPA_DFB(sum_2);
+    constexpr uint32_t cb_exp_max_diff = SDPA_DFB(exp_max_diff);
+    constexpr uint32_t cb_prev_sum_2 = SDPA_DFB(prev_sum_2);
+    constexpr uint32_t cb_exp_max_diff_2 = SDPA_DFB(exp_max_diff_2);
+    constexpr uint32_t cb_out_accumulate_im_2 = SDPA_DFB(out_accumulate_im_2);
 
-    constexpr uint32_t cb_out_o = tt::CBIndex::c_16;
-    constexpr uint32_t cb_out_m = tt::CBIndex::c_17;
-    constexpr uint32_t cb_out_l = tt::CBIndex::c_18;
-    constexpr uint32_t cb_out_final = tt::CBIndex::c_20;
+    constexpr uint32_t cb_out_o = SDPA_DFB(out_o);
+    constexpr uint32_t cb_out_m = SDPA_DFB(out_m);
+    constexpr uint32_t cb_out_l = SDPA_DFB(out_l);
+    constexpr uint32_t cb_out_final = SDPA_DFB(out);
 
     // Runtime arguments
-    uint32_t arg_idx = 0;
-    const bool do_reduce = get_arg_val<uint32_t>(arg_idx++) == 1;
+    const bool do_reduce = get_arg(args::do_reduce) == 1;
     const bool apply_mask_at_last_chunk = do_reduce && is_causal;
-    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t cur_batch = get_arg(args::cur_batch);
+    const uint32_t core_num_in_reduce = get_arg(args::core_num_in_reduce);
+    const uint32_t cur_pos_arg = get_arg(args::cur_pos_arg);
 
     // Tree reduction runtime arguments
-    const bool is_tree_root = get_arg_val<uint32_t>(arg_idx++) == 1;
-    const uint32_t parent_core_in_group = get_arg_val<uint32_t>(arg_idx++);
+    const bool is_tree_root = get_arg(args::is_tree_root) == 1;
+    const uint32_t parent_core_in_group = get_arg(args::parent_core_in_group);
     const bool has_parent = parent_core_in_group != UINT32_MAX;
 
     // Read children_per_round array
@@ -145,15 +146,10 @@ void kernel_main() {
     static_assert(num_tree_rounds <= MAX_TREE_REDUCTION_ROUNDS);
     uint32_t children_per_round[MAX_TREE_REDUCTION_ROUNDS];
     for (uint32_t r = 0; r < num_tree_rounds; ++r) {
-        children_per_round[r] = get_arg_val<uint32_t>(arg_idx + r);
+        children_per_round[r] = get_arg(args::children_per_round)[r];
     }
 
-    // Idle core
-    // get_arg_val<uint32_t>(0) can go from 0-63 for the core_num; for active cores 65 is out of range so 65 indicates
-    // an idle_core
-    if (get_arg_val<uint32_t>(0) == 65) {
-        return;
-    }
+    // (No idle cores: the program runs on the active cores only.)
 
     // Get cur_pos
     constexpr uint32_t cur_pos_base = St * 32 - 1;

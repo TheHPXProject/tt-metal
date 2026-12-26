@@ -8,9 +8,11 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 #include <vector>
 
 #include "ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
+#include "ttnn/operations/transformer/sdpa_decode/device/kernels/metal2_bindings.hpp"
 #include "dataflow_common.hpp"
 
 void kernel_main() {
@@ -21,96 +23,93 @@ void kernel_main() {
     We want to read for a particular batch cur_batch, and sequence length up to padded layer length.
     We read Q: (cur_batch, PNHt, DHt), K: (cur_batch, PSt, DHt), V: (cur_batch, PSt, DHt), mask: (cur_batch, PNHt, PSt)
     */
-    constexpr uint32_t B = get_compile_time_arg_val(0);           // batch size
-    constexpr uint32_t PNHt = get_compile_time_arg_val(1);        // padded number of heads in tiles
-    constexpr uint32_t St = get_compile_time_arg_val(2);          // full sequence length of kv cache in tiles
-    constexpr uint32_t DHt = get_compile_time_arg_val(3);         // head dim
-    constexpr uint32_t vDHt = get_compile_time_arg_val(4);        // head dim of V
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);  // number of tiles in seqlen of a k/v/mask chunk
-    constexpr uint32_t num_cores = get_compile_time_arg_val(6);
-    constexpr bool is_q_sharded = get_compile_time_arg_val(7);
-    constexpr uint32_t index_stick_size_B = get_compile_time_arg_val(8);
-    constexpr bool is_paged_attention = get_compile_time_arg_val(9) == 1;
-    constexpr uint32_t num_kv_heads = get_compile_time_arg_val(10);
-    constexpr uint32_t block_size_t = get_compile_time_arg_val(11);
-    constexpr uint32_t Bkv = get_compile_time_arg_val(12);
-    constexpr uint32_t q_heads_parallel_factor = get_compile_time_arg_val(13);
-    constexpr uint32_t num_cores_per_head = get_compile_time_arg_val(14);
-    constexpr uint32_t num_heads_per_core = get_compile_time_arg_val(15);
-    constexpr uint32_t num_output_cores = get_compile_time_arg_val(16);
-    constexpr bool is_causal = get_compile_time_arg_val(17) == 1;
-    constexpr bool use_attention_mask = get_compile_time_arg_val(18) == 1;
-    constexpr bool use_attention_sink = get_compile_time_arg_val(19) == 1;
-    constexpr uint32_t max_dynamic_chunk_size = get_compile_time_arg_val(20);
-    constexpr bool tilize_q = get_compile_time_arg_val(21) == 1;
-    constexpr bool reuse_k = get_compile_time_arg_val(22) == 1;
-    constexpr bool use_half_tile = get_compile_time_arg_val(23);
-    constexpr uint32_t q_chunk_size_bytes = get_compile_time_arg_val(24);
-    constexpr bool is_cur_pos_tensor_sharded = get_compile_time_arg_val(25);
-    constexpr bool is_page_table_sharded = get_compile_time_arg_val(26);
-    constexpr uint32_t q_page_size_bytes = get_compile_time_arg_val(27);
-    constexpr uint32_t sliding_window_size = get_compile_time_arg_val(28);
-    constexpr uint32_t original_block_size = get_compile_time_arg_val(29);
+    constexpr uint32_t B = get_arg(args::B);                    // batch size
+    constexpr uint32_t PNHt = get_arg(args::PNHt);              // padded number of heads in tiles
+    constexpr uint32_t St = get_arg(args::St);                  // full sequence length of kv cache in tiles
+    constexpr uint32_t DHt = get_arg(args::DHt);                // head dim
+    constexpr uint32_t vDHt = get_arg(args::vDHt);              // head dim of V
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);  // number of tiles in seqlen of a k/v/mask chunk
+    constexpr uint32_t num_cores = get_arg(args::num_cores);
+    constexpr bool is_q_sharded = get_arg(args::is_q_sharded);
+    constexpr uint32_t index_stick_size_B = get_arg(args::index_stick_size_B);
+    constexpr bool is_paged_attention = get_arg(args::is_paged_attention) == 1;
+    constexpr uint32_t num_kv_heads = get_arg(args::num_kv_heads);
+    constexpr uint32_t block_size_t = get_arg(args::block_size_t);
+    constexpr uint32_t Bkv = get_arg(args::Bkv);
+    constexpr uint32_t q_heads_parallel_factor = get_arg(args::q_heads_parallel_factor);
+    constexpr uint32_t num_cores_per_head = get_arg(args::num_cores_per_head);
+    constexpr uint32_t num_heads_per_core = get_arg(args::num_heads_per_core);
+    constexpr uint32_t num_output_cores = get_arg(args::num_output_cores);
+    constexpr bool is_causal = get_arg(args::is_causal) == 1;
+    constexpr bool use_attention_mask = get_arg(args::use_attention_mask) == 1;
+    constexpr bool use_attention_sink = get_arg(args::use_attention_sink) == 1;
+    constexpr uint32_t max_dynamic_chunk_size = get_arg(args::max_dynamic_chunk_size);
+    constexpr bool tilize_q = get_arg(args::tilize_q) == 1;
+    constexpr bool reuse_k = get_arg(args::reuse_k) == 1;
+    constexpr bool use_half_tile = get_arg(args::use_half_tile);
+    constexpr uint32_t q_chunk_size_bytes = get_arg(args::q_chunk_size_bytes);
+    constexpr bool is_cur_pos_tensor_sharded = get_arg(args::is_cur_pos_tensor_sharded);
+    constexpr bool is_page_table_sharded = get_arg(args::is_page_table_sharded);
+    constexpr uint32_t q_page_size_bytes = get_arg(args::q_page_size_bytes);
+    constexpr uint32_t sliding_window_size = get_arg(args::sliding_window_size);
+    constexpr uint32_t original_block_size = get_arg(args::original_block_size);
     constexpr bool has_block_padding = is_paged_attention && original_block_size > 0 && original_block_size < 32;
-    constexpr uint32_t k_mcast_semaphore_id = get_compile_time_arg_val(30);
-    constexpr bool q_locally_available = get_compile_time_arg_val(31) == 1;
-    constexpr bool use_k_mcast = get_compile_time_arg_val(32) == 1;
-    constexpr uint32_t Bmask = get_compile_time_arg_val(33);
+    constexpr bool q_locally_available = get_arg(args::q_locally_available) == 1;
+    constexpr bool use_k_mcast = get_arg(args::use_k_mcast) == 1;
+    constexpr uint32_t Bmask = get_arg(args::Bmask);
     // 0 = unbounded cache (legacy); nonzero = wrap virtual tile index mod this value
     // before page_table lookup. Value is in TILE rows (= cache_position_modulo /
     // TILE_HEIGHT). Validated to be a multiple of block_size_t at op level.
-    constexpr uint32_t capacity_t = get_compile_time_arg_val(34);
+    constexpr uint32_t capacity_t = get_arg(args::capacity_t);
     // Speculative multi-position mode: Tg candidates share one batch row (PNHt == Tg) and the
     // scan range is driven by the LAST (largest) entry of this batch row's GROUP of Tg bounds,
     // i.e. cur_pos[cur_batch*Tg + Tg-1], rather than by cur_pos[cur_batch]. 0 = off.
-    constexpr uint32_t spec_multi_pos_T = get_compile_time_arg_val(35);
+    constexpr uint32_t spec_multi_pos_T = get_arg(args::spec_multi_pos_T);
     constexpr bool spec_multi_pos = spec_multi_pos_T > 0;
 
-    constexpr auto q_args = TensorAccessorArgs<36>();
-    constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
-    constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
-    constexpr auto mask_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
-    constexpr auto pos_args = TensorAccessorArgs<mask_args.next_compile_time_args_offset()>();
-    constexpr auto page_table_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
-    constexpr auto attention_sink_args = TensorAccessorArgs<page_table_args.next_compile_time_args_offset()>();
+    // The tensors' accessor arguments and addresses, from their bindings (Metal 2.0). Q isn't bound when it is read
+    // in place (borrowed by q_in), V is K's binding with MLA, the optional tensors only when present.
+    constexpr auto q_args = SDPA_TENSOR_ARGS(q);
+    constexpr auto k_args = SDPA_TENSOR_ARGS(k);
+    constexpr auto v_args = SDPA_TENSOR_ARGS(v);
+    constexpr auto mask_args = SDPA_TENSOR_ARGS(attn_mask);
+    constexpr auto pos_args = SDPA_TENSOR_ARGS(cur_pos);
+    constexpr auto page_table_args = SDPA_TENSOR_ARGS(page_table);
+    constexpr auto attention_sink_args = SDPA_TENSOR_ARGS(attention_sink);
 
-    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
-    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
-    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
-    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
-    constexpr uint32_t cb_attention_sink = tt::CBIndex::c_4;
-    // #44366: cur_pos is consumed by both the writer (c_8) and compute (c_15).
-    // Using one shared CB races — whichever consumer pops first drains the
-    // count and the other hangs waiting for tiles. Each consumer gets its own CB.
-    constexpr uint32_t cb_writer_cur_pos = tt::CBIndex::c_8;
-    constexpr uint32_t cb_id_page_table = tt::CBIndex::c_9;
-    constexpr uint32_t cb_q_rm = tt::CBIndex::c_10;
-    constexpr uint32_t cb_compute_cur_pos = tt::CBIndex::c_15;
+    constexpr uint32_t cb_q_in = SDPA_DFB(q_in);
+    constexpr uint32_t cb_k_in = SDPA_DFB(k_in);
+    constexpr uint32_t cb_v_in = SDPA_DFB(v_in);
+    constexpr uint32_t cb_mask_in = SDPA_DFB(mask_in);
+    constexpr uint32_t cb_attention_sink = SDPA_DFB(attention_sink);
+    // #44366: cur_pos is consumed by both the writer (writer_cur_pos) and compute (compute_cur_pos).
+    // Using one shared buffer races — whichever consumer pops first drains the
+    // count and the other hangs waiting for tiles. Each consumer gets its own buffer.
+    constexpr uint32_t cb_writer_cur_pos = SDPA_DFB(writer_cur_pos);
+    constexpr uint32_t cb_id_page_table = SDPA_DFB(page_table);
+    constexpr uint32_t cb_q_rm = SDPA_DFB(q_rm);
+    constexpr uint32_t cb_compute_cur_pos = SDPA_DFB(compute_cur_pos);
 
-    uint32_t arg_idx = 0;
-    const uint32_t q_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t k_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t v_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t pos_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t page_table_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mask_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t attention_sink_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t page_table_page_size = get_arg_val<uint32_t>(arg_idx++);
-    const bool is_output_core = get_arg_val<uint32_t>(arg_idx++) == 1;
-    const uint32_t cur_head_group = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
-    const bool do_k_mcast = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_y0 = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_y1 = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_dests = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t q_addr = SDPA_TENSOR_ADDRESS(q);
+    const uint32_t k_addr = SDPA_TENSOR_ADDRESS(k);
+    const uint32_t v_addr = SDPA_TENSOR_ADDRESS(v);
+    const uint32_t pos_addr = SDPA_TENSOR_ADDRESS(cur_pos);
+    const uint32_t page_table_addr = SDPA_TENSOR_ADDRESS(page_table);
+    const uint32_t mask_addr = SDPA_TENSOR_ADDRESS(attn_mask);
+    const uint32_t attention_sink_addr = SDPA_TENSOR_ADDRESS(attention_sink);
+    const uint32_t page_table_page_size = get_arg(args::page_table_page_size);
+    const bool is_output_core = get_arg(args::is_output_core) == 1;
+    const uint32_t cur_head_group = get_arg(args::cur_head_group);
+    const uint32_t cur_batch = get_arg(args::cur_batch);
+    const uint32_t core_num_in_reduce = get_arg(args::core_num_in_reduce);
+    const uint32_t cur_pos_arg = get_arg(args::cur_pos_arg);
+    const bool do_k_mcast = get_arg(args::do_k_mcast);
+    const uint32_t mcast_x = get_arg(args::mcast_x);
+    const uint32_t mcast_y0 = get_arg(args::mcast_y0);
+    const uint32_t mcast_y1 = get_arg(args::mcast_y1);
+    const uint32_t num_dests = get_arg(args::num_dests);
 
-    // idle core
-    if (q_addr == 0) {
-        return;
-    }
+    // (No idle cores: the program runs on the active cores only.)
 
     // Get cur_pos
     constexpr uint32_t cur_pos_base = St * 32 - 1;
@@ -200,9 +199,8 @@ void kernel_main() {
         return;  // early exit because no computes needs to be done
     }
 
-    tt_l1_ptr uint32_t* all_output_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_output_cores;
-    tt_l1_ptr uint32_t* all_output_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx++));
+    const auto all_output_noc_x = get_arg(args::all_output_noc_x);
+    const auto all_output_noc_y = get_arg(args::all_output_noc_y);
 
     uint32_t output_core_noc_x = all_output_noc_x[cur_batch];
     uint32_t output_core_noc_y = all_output_noc_y[cur_batch];
@@ -315,7 +313,9 @@ void kernel_main() {
             .mcast_y0 = mcast_y0,
             .mcast_y1 = mcast_y1,
             .num_dests = num_dests,
-            .mcast_sem_id = k_mcast_semaphore_id};
+            // The bound semaphore's id; Blackhole DM bindings always resolve to the plain L1 word
+            // (SemScope::LOCAL_NONATOMIC), which is what Semaphore<>(id) in read_k uses.
+            .mcast_sem_id = sem::k_mcast.id};
 
         if constexpr (is_paged_attention) {
             for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {

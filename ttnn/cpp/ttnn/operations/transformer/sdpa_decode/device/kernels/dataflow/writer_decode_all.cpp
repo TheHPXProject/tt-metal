@@ -9,7 +9,9 @@
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
+#include "ttnn/operations/transformer/sdpa_decode/device/kernels/metal2_bindings.hpp"
 #include "dataflow_common.hpp"
 
 #define MAX_TREE_REDUCTION_ROUNDS 6
@@ -17,70 +19,73 @@
 void kernel_main() {
     Noc noc;
 
-    constexpr uint32_t PNHt = get_compile_time_arg_val(0);        // padded number of heads in tiles
-    constexpr uint32_t St = get_compile_time_arg_val(1);          // full sequence length of kv cache in tiles
-    constexpr uint32_t vDHt = get_compile_time_arg_val(2);        // head dim for V
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(3);  // number of tiles in seqlen of a k/v/mask chunk
-    constexpr uint32_t identity_scalar_packed = get_compile_time_arg_val(4);
-    constexpr uint32_t num_cores_per_batch = get_compile_time_arg_val(5);           // num cores per batch
-    constexpr uint32_t num_cores = get_compile_time_arg_val(6);                     // num running cores in total
-    constexpr uint32_t reducer_semaphore_id = get_compile_time_arg_val(7);          // semaphore ID for reducer
+    constexpr uint32_t PNHt = get_arg(args::PNHt);              // padded number of heads in tiles
+    constexpr uint32_t St = get_arg(args::St);                  // full sequence length of kv cache in tiles
+    constexpr uint32_t vDHt = get_arg(args::vDHt);              // head dim for V
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);  // number of tiles in seqlen of a k/v/mask chunk
+    constexpr uint32_t identity_scalar_packed = get_arg(args::identity_scalar_packed);
+    constexpr uint32_t num_cores_per_batch = get_arg(args::num_cores_per_batch);  // num cores per batch
+    constexpr uint32_t num_cores = get_arg(args::num_cores);                      // num running cores in total
+    // The bound semaphores' ids. Blackhole DM bindings always resolve to the plain L1 word
+    // (SemScope::LOCAL_NONATOMIC), which is what get_semaphore(id) and Semaphore<>(id) use below.
+    constexpr uint32_t reducer_semaphore_id = sem::reducer.id;                      // semaphore ID for reducer
     uint32_t reducer_semaphore_addr = get_semaphore(reducer_semaphore_id);          // semaphore for reducer
-    constexpr uint32_t output_semaphore_id = get_compile_time_arg_val(8);           // semaphore ID for sender
-    constexpr bool is_out_sharded = get_compile_time_arg_val(9);
-    constexpr uint32_t num_q_heads = get_compile_time_arg_val(10);
-    constexpr uint32_t num_kv_heads = get_compile_time_arg_val(11);
-    constexpr uint32_t num_cores_per_head = get_compile_time_arg_val(12);
-    constexpr uint32_t num_heads_per_core = get_compile_time_arg_val(13);
-    constexpr uint32_t num_reducer_cores = get_compile_time_arg_val(14);
-    constexpr uint32_t num_output_cores = get_compile_time_arg_val(15);
-    constexpr uint32_t ELEMENT_SIZE = get_compile_time_arg_val(16);
-    constexpr bool is_causal = get_compile_time_arg_val(17) == 1;
-    constexpr uint32_t max_dynamic_chunk_size = get_compile_time_arg_val(18);
-    constexpr uint32_t q_heads_parallel_factor = get_compile_time_arg_val(19);
-    constexpr uint32_t sliding_window_size = get_compile_time_arg_val(20);
-    constexpr uint32_t original_block_size = get_compile_time_arg_val(21);
+    constexpr uint32_t output_semaphore_id = sem::output.id;                        // semaphore ID for sender
+    constexpr bool is_out_sharded = get_arg(args::is_out_sharded);
+    constexpr uint32_t num_q_heads = get_arg(args::num_q_heads);
+    constexpr uint32_t num_kv_heads = get_arg(args::num_kv_heads);
+    constexpr uint32_t num_cores_per_head = get_arg(args::num_cores_per_head);
+    constexpr uint32_t num_heads_per_core = get_arg(args::num_heads_per_core);
+    constexpr uint32_t num_reducer_cores = get_arg(args::num_reducer_cores);
+    constexpr uint32_t num_output_cores = get_arg(args::num_output_cores);
+    constexpr uint32_t ELEMENT_SIZE = get_arg(args::ELEMENT_SIZE);
+    constexpr bool is_causal = get_arg(args::is_causal) == 1;
+    constexpr uint32_t max_dynamic_chunk_size = get_arg(args::max_dynamic_chunk_size);
+    constexpr uint32_t q_heads_parallel_factor = get_arg(args::q_heads_parallel_factor);
+    constexpr uint32_t sliding_window_size = get_arg(args::sliding_window_size);
+    constexpr uint32_t original_block_size = get_arg(args::original_block_size);
     constexpr bool has_block_padding = original_block_size > 0 && original_block_size < 32;
     // Speculative multi-position mode: Tg candidates on each batch row, PNHt == Tg, one causal
     // bound per row-tile taken from this row's group of Tg entries in the [B*Tg] cur_pos
     // vector (group base = cur_batch*Tg). 0 = off.
-    constexpr uint32_t spec_multi_pos_T = get_compile_time_arg_val(22);
+    constexpr uint32_t spec_multi_pos_T = get_arg(args::spec_multi_pos_T);
     constexpr bool spec_multi_pos = spec_multi_pos_T > 0;
 
-    constexpr auto out_args = TensorAccessorArgs<23>();
+    // The output's accessor arguments and address, from its binding (Metal 2.0; absent when the output is sharded and
+    // the out buffer is in its L1)
+    constexpr auto out_args = SDPA_TENSOR_ARGS(out);
 
-    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
-    constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
-    constexpr uint32_t cb_m_in = tt::CBIndex::c_6;
-    constexpr uint32_t cb_l_in = tt::CBIndex::c_7;
-    // #44366: c_8 is the writer-only cur_pos CB after the split.
-    // Compute reads from c_15 (see sdpa_flash_decode.cpp), so the writer
-    // owns c_8 alone and can always pop it.
-    constexpr uint32_t cb_cur_pos = tt::CBIndex::c_8;
-    constexpr uint32_t cb_col_identity = tt::CBIndex::c_11;
-    constexpr uint32_t cb_zero_in = tt::CBIndex::c_12;
-    constexpr uint32_t cb_sliding_window_mask_in = tt::CBIndex::c_13;  // Separate buffer for sliding window mask
-    constexpr uint32_t cb_block_pad_mask = tt::CBIndex::c_14;          // Block padding mask (block_size < TILE_HEIGHT)
-    constexpr uint32_t cb_out_o = tt::CBIndex::c_16;
-    constexpr uint32_t cb_out_worker = tt::CBIndex::c_16;
-    constexpr uint32_t cb_out_m = tt::CBIndex::c_17;
-    constexpr uint32_t cb_out_l = tt::CBIndex::c_18;
+    constexpr uint32_t cb_mask_in = SDPA_DFB(mask_in);
+    constexpr uint32_t cb_identity_scale_in = SDPA_DFB(identity_scale_in);
+    constexpr uint32_t cb_m_in = SDPA_DFB(m_in);
+    constexpr uint32_t cb_l_in = SDPA_DFB(l_in);
+    // #44366: writer_cur_pos is the writer-only cur_pos buffer after the split.
+    // Compute reads from compute_cur_pos (see sdpa_flash_decode.cpp), so the writer
+    // owns writer_cur_pos alone and can always pop it.
+    constexpr uint32_t cb_cur_pos = SDPA_DFB(writer_cur_pos);
+    constexpr uint32_t cb_col_identity = SDPA_DFB(col_identity);
+    constexpr uint32_t cb_zero_in = SDPA_DFB(zero_in);
+    constexpr uint32_t cb_sliding_window_mask_in = SDPA_DFB(sliding_window_mask_in);  // Separate sliding window mask
+    constexpr uint32_t cb_block_pad_mask = SDPA_DFB(block_pad_mask);  // Block padding mask (block_size < TILE_HEIGHT)
+    constexpr uint32_t cb_out_o = SDPA_DFB(out_o);
+    constexpr uint32_t cb_out_worker = SDPA_DFB(out_o);
+    constexpr uint32_t cb_out_m = SDPA_DFB(out_m);
+    constexpr uint32_t cb_out_l = SDPA_DFB(out_l);
     constexpr uint32_t cb_intermed_out =
-        tt::CBIndex::c_19;  // this cb holds the output intermediates from other worker cores
-    constexpr uint32_t cb_out = tt::CBIndex::c_20;
+        SDPA_DFB(intermed_out);  // this buffer holds the output intermediates from other worker cores
+    constexpr uint32_t cb_out = SDPA_DFB(out);
 
-    uint32_t arg_idx = 0;
-    const uint32_t out_addr = get_arg_val<uint32_t>(arg_idx++);
-    const bool do_output = get_arg_val<uint32_t>(arg_idx++) == 1;
-    const uint32_t cur_head_group = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t out_addr = SDPA_TENSOR_ADDRESS(out);
+    const bool do_output = get_arg(args::do_output) == 1;
+    const uint32_t cur_head_group = get_arg(args::cur_head_group);
+    const uint32_t cur_batch = get_arg(args::cur_batch);
+    const uint32_t core_num_in_reduce = get_arg(args::core_num_in_reduce);
+    const uint32_t cur_pos_arg = get_arg(args::cur_pos_arg);
 
     // Tree reduction parameters
-    const bool is_tree_root = get_arg_val<uint32_t>(arg_idx++) == 1;
-    const uint32_t parent_core_in_group = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t send_at_round = get_arg_val<uint32_t>(arg_idx++);
+    const bool is_tree_root = get_arg(args::is_tree_root) == 1;
+    const uint32_t parent_core_in_group = get_arg(args::parent_core_in_group);
+    const uint32_t send_at_round = get_arg(args::send_at_round);
 
     // Semaphore encoding: each round uses a 4-bit field (nibble) in the semaphore value
     // Round 0: bits 0-3, Round 1: bits 4-7, Round 2: bits 8-11, etc.
@@ -93,19 +98,14 @@ void kernel_main() {
 
     uint32_t children_per_round[MAX_TREE_REDUCTION_ROUNDS];
     for (uint32_t r = 0; r < MAX_TREE_REDUCTION_ROUNDS; ++r) {
-        children_per_round[r] = get_arg_val<uint32_t>(arg_idx++);
+        children_per_round[r] = get_arg(args::children_per_round)[r];
     }
 
     // Read reduction group physical core coordinates
-    tt_l1_ptr uint32_t* reduction_group_core_xs = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_cores_per_head;
-    tt_l1_ptr uint32_t* reduction_group_core_ys = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_cores_per_head;
+    const auto reduction_group_core_xs = get_arg(args::reduction_group_core_xs);
+    const auto reduction_group_core_ys = get_arg(args::reduction_group_core_ys);
 
-    // idle core
-    if (out_addr == 0) {
-        return;
-    }
+    // (No idle cores: the program runs on the active cores only.)
     // Get cur_pos
     constexpr uint32_t cur_pos_base = St * 32 - 1;
     uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
@@ -200,13 +200,10 @@ void kernel_main() {
     // We send if we have a parent (and we have data, which we do if we reach here)
     const bool should_send_to_parent = (parent_core_in_group != UINT32_MAX);
 
-    tt_l1_ptr uint32_t* all_reducer_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_reducer_cores;
-    tt_l1_ptr uint32_t* all_reducer_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_reducer_cores;
-    tt_l1_ptr uint32_t* all_output_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_output_cores;
-    tt_l1_ptr uint32_t* all_output_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx++));
+    const auto all_reducer_noc_x = get_arg(args::all_reducer_noc_x);
+    const auto all_reducer_noc_y = get_arg(args::all_reducer_noc_y);
+    const auto all_output_noc_x = get_arg(args::all_output_noc_x);
+    const auto all_output_noc_y = get_arg(args::all_output_noc_y);
 
     constexpr uint32_t out_chunk_tiles = PNHt * vDHt;
 
