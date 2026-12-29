@@ -452,6 +452,10 @@ int main() {
                 run.device.set(kPrefetcherX, kFetchBase + 4 * i, 1);
             }
         });
+        refused("a device that was opened again", "opened again", [](Run& run) {
+            // the pointer of a queue with other settings
+            run.device.set(kDramX, kDramBase + run.handover.cq.issue_q_wr_addr, kDramBase >> 4);
+        });
         refused("a queue without a journal", "no place", [](Run& run) { run.handover.cq.journal_addr = 0; });
         refused("a queue that was given back", "given back", [](Run& run) {
             const auto taken = replay::take_over(run.device, run.handover, owner, 1000);

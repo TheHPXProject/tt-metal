@@ -39,6 +39,17 @@ uint32_t place_address(const CommandQueueSettings& settings, uint32_t place) {
     return settings.journal_addr + place * Journal::place_size_B;
 }
 
+// Whether a writer that noted this state last can have left the queue's write pointer there: where the state says, or
+// after one more command, which may have wrapped to the start of the queue.
+bool can_be_write_ptr(
+    uint32_t write_ptr_16B, const CommandQueueState& state, const SystemMemoryCQInterface& queue, uint32_t most_B) {
+    const uint32_t base = queue.issue_queue_base_16B(), limit = queue.issue_fifo_limit;
+    const uint32_t most = most_B >> 4, noted = state.issue_fifo_wr_ptr;
+    const bool further = write_ptr_16B >= noted && write_ptr_16B <= noted + most;
+    const bool wrapped = noted + most >= limit && write_ptr_16B <= base + most;
+    return write_ptr_16B >= base && write_ptr_16B < limit && (further || wrapped);
+}
+
 }  // namespace
 
 Journal::Journal(DeviceMemory& memory, const CommandQueueSettings& settings, const QueueOwner& owner) :
@@ -154,6 +165,22 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
         write_ptr > layout.base && write_ptr <= layout.limit && (write_ptr - layout.base) % layout.entry_size_B == 0,
         "The journal of CQ {} names no entry of the fetch queue",
         cq.cq_id);
+    // A device that was opened again since has its write pointer somewhere else. Near the older record is right as
+    // well: whoever goes on from it moves the pointer before the next record is written.
+    const SystemMemoryCQInterface queue(
+        /*channel=*/0, cq.cq_id, cq.cq_size, cq.cq_start, cq.issue_alignment, cq.dram_base);
+    const uint32_t most_B = layout.max_command_size_B;
+    uint32_t queue_write_ptr = 0;
+    memory.read(
+        cq.dram_noc_x, cq.dram_noc_y, queue.offset + cq.issue_q_wr_addr, &queue_write_ptr, sizeof(queue_write_ptr));
+    TT_FATAL(
+        can_be_write_ptr(queue_write_ptr, last.state, queue, most_B) ||
+            (before && can_be_write_ptr(queue_write_ptr, before->state, queue, most_B)),
+        "The write pointer of CQ {} is {}, which isn't where its journal ends, at {}: the device was opened again",
+        cq.cq_id,
+        queue_write_ptr,
+        last.state.issue_fifo_wr_ptr);
+
     const uint32_t entry_addr = write_ptr - layout.entry_size_B;
     const uint32_t entry_before = (entry_addr == layout.base ? layout.limit : entry_addr) - layout.entry_size_B;
 
