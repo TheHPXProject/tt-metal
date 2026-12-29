@@ -174,8 +174,8 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
         "The journal of CQ {} names no entry of the fetch queue",
         cq.cq_id);
     // A device that was opened again since usually has its write pointer somewhere else. Not always: that nobody has
-    // opened it is up to the caller. Near the older record is right as
-    // well: whoever goes on from it moves the pointer before the next record is written.
+    // opened it is up to the caller. Near the older record is right as well: whoever goes on from it moves the pointer
+    // before the next record is written.
     const SystemMemoryCQInterface queue(
         /*channel=*/0, cq.cq_id, cq.cq_size, cq.cq_start, cq.issue_alignment, cq.dram_base);
     const uint32_t most_B = layout.max_command_size_B;

@@ -13,6 +13,7 @@
 //
 // Everything else, and whatever isn't allowed, is answered with "N no REASON". After "returned" with a wrong file the
 // lease has ended, and the queue counts as not given back; with a new lease, the right file can still be returned.
+// After the "ok" to "close", wait for the process to end before starting another one.
 //
 // Without tt-metal, so that it can be tested without a device: what the answers do to it is behind HeldDevice.
 //
@@ -71,8 +72,17 @@ public:
 
     State state() const { return state_; }
 
+    // The last answer reached nobody. If it was a promise, no model can have been started with it: it isn't out
+    void undelivered() {
+        if (just_promised_ && state_ == State::leased) {
+            state_ = State::handed_over;
+        }
+        just_promised_ = false;
+    }
+
     // The answer to one line, without its line end. Never throws for what the line says or for what the device does.
     std::string answer(std::string_view line) {
+        just_promised_ = false;
         const std::string_view number = next_word(line);
         uint64_t n = 0;
         if (!parse(number, n) || n == 0) {
@@ -140,6 +150,7 @@ private:
         // Read from the card, not remembered: a wrong answer here could hang the chip. No promise if this throws
         const char* how = device_.fresh() ? " fresh " : " take-over ";
         state_ = State::leased;
+        just_promised_ = true;
         return "yes " + std::to_string(++lease_) + how + handed_over_.path;
     }
 
@@ -199,7 +210,8 @@ private:
 
     HeldDevice& device_;
     HandedOver handed_over_;
-    uint64_t lease_ = 0;  // the last one given out
+    uint64_t lease_ = 0;          // the last one given out
+    bool just_promised_ = false;  // by the last answer
     State state_ = State::handed_over;
 };
 

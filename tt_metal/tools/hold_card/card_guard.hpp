@@ -20,6 +20,8 @@
 #include <string_view>
 #include <system_error>
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace hold_card {
@@ -55,6 +57,12 @@ inline void check_environment(bool simulator) {
     if (!simulator && environment("TT_METAL_DISABLE_DMA_OPS") != "1") {
         throw std::runtime_error("TT_METAL_DISABLE_DMA_OPS must be 1 on the card: a DMA transfer has hung");
     }
+    // tt-metal would call MPI_Init as one more process of the job this was started in, whose end would end this program
+    for (const char* name : {"OMPI_COMM_WORLD_SIZE", "PMIX_RANK"}) {
+        if (std::getenv(name) != nullptr) {
+            throw std::runtime_error(std::string(name) + " must not be set: this program is no part of an MPI job");
+        }
+    }
     // Nothing else. Many of tt-metal's settings read from the device in the background, build other kernels (which
     // would then be in the recordings), run commands when an operation takes long, or change the card itself, and there
     // are more with every version.
@@ -88,7 +96,21 @@ inline void check_environment(bool simulator) {
 // while the chip is at work. When the last process closes a Blackhole, the driver may lower its clocks
 inline void ignore_signals() {
     for (const int signal :
-         {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGALRM, SIGVTALRM, SIGPROF, SIGUSR1, SIGUSR2, SIGXCPU, SIGXFSZ}) {
+         {SIGHUP,
+          SIGINT,
+          SIGQUIT,
+          SIGTERM,
+          SIGPIPE,
+          SIGALRM,
+          SIGVTALRM,
+          SIGPROF,
+          SIGUSR1,
+          SIGUSR2,
+          SIGXCPU,
+          SIGXFSZ,
+          SIGIO,
+          SIGPWR,
+          SIGSTKFLT}) {
         if (std::signal(signal, SIG_IGN) == SIG_ERR) {
             throw std::runtime_error("can't ignore signals");
         }
@@ -118,6 +140,16 @@ public:
     InUse& operator=(const InUse&) = delete;
 
     const std::filesystem::path& path() const noexcept { return path_; }
+
+    // To be called now and then: many systems delete old files in /var/tmp, after 30 days for instance. Creates the
+    // file again if somebody has removed it
+    void refresh() const noexcept {
+        const int file = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (file >= 0) {
+            ::futimens(file, nullptr);
+            ::close(file);
+        }
+    }
 
     // The device is closed, or can be opened anew
     void remove() const noexcept {

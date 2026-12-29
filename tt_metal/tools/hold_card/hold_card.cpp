@@ -22,13 +22,15 @@
 // reads blocks this program.
 //
 // The environment has to have TT_METAL_DRAM_BACKED_CQ=1, TT_METAL_RESERVED_DRAM_CHANNELS=4,5,6,7,
-// TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0 and TT_METAL_DISABLE_DMA_OPS=1. This is checked before the device
-// is opened: opening alone already writes to the channels that aren't reserved, which are the memory of the nodes'
-// Linux.
+// TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0 and TT_METAL_DISABLE_DMA_OPS=1, and nothing of an MPI job. This
+// is checked before the device is opened: opening alone already writes to the channels that aren't reserved, which are
+// the memory of the nodes' Linux.
 //
-// Exit codes: 0 the device is closed; 1 failed before the handover; 3 left without closing the device. After 3 nothing
-// may open it before the chip is known to have finished. /var/tmp/hand_over_card.in-use stays then, which keeps this
-// program from starting, and others that look for the same file.
+// Exit codes: 0 the device is closed; 1 failed before the handover; 3 left without closing the device. Any other end
+// (abort, a signal) means the same as 3. After 3 nothing may open the device before the chip is known to have finished.
+// /var/tmp/hand_over_card.in-use stays then, which keeps this program from starting, and others that look for the same
+// file. It also stays after 1 if nobody knows how the chip is. A system that deletes old files there does so with this
+// one once the program has ended.
 
 #include "hold_card.hpp"
 

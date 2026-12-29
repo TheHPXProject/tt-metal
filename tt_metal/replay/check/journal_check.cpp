@@ -407,12 +407,26 @@ void given_back_to_the_host() {
         expect(
             throws([&] { replay::check_given_back(run.device, handover, back); }),
             "the right place, but not given back");
+        // Also if the other note, which is of an earlier place, can't be read: the newest one has the right state
+        for (uint32_t place = 0; place != 2; ++place) {
+            const uint64_t address = handover.cq.journal_addr + place * replay::Journal::place_size_B + 40;
+            const uint32_t word = run.device.at(kDramX, address);
+            run.device.set(kDramX, address, ~word);
+            expect(
+                throws([&] { replay::check_given_back(run.device, handover, back); }), "not given back, with one note");
+            run.device.set(kDramX, address, word);
+        }
         queue.close_journal();
     }
     const auto accepted = [&](const replay::Handover& file) {
         return !throws([&] { replay::check_given_back(run.device, handover, file); });
     };
     expect(accepted(back), "what the writer left");
+    // file and notes agree, but somebody has used the queue since
+    const uint32_t write_ptr = run.device.at(kDramX, write_ptr_address);
+    run.device.set(kDramX, write_ptr_address, write_ptr + 4);
+    expect(!accepted(back), "the write pointer has moved since");
+    run.device.set(kDramX, write_ptr_address, write_ptr);
 
     // each part of the state, wrong by one
     std::vector<replay::Handover> wrong(7 + 3 * back.workers.launch_message_buffer_state.size(), back);

@@ -134,6 +134,22 @@ void conversations() {
         HPX_EXPECT(holder.answer("8 close"), "8 ok");
     }
     {
+        // an answer that reached nobody: only a promise in just that answer is taken back
+        TestDevice device;
+        Holder holder(device, {"s1", "/tmp/a b/1.bin"});
+        HPX_EXPECT(holder.answer("1 promise s1"), "1 yes 1 fresh /tmp/a b/1.bin");
+        holder.undelivered();
+        HPX_EXPECT(holder.answer("2 ended 1"), "2 no this lease isn't out");
+        HPX_EXPECT(holder.answer("3 promise s1"), "3 yes 2 fresh /tmp/a b/1.bin");
+        HPX_EXPECT(holder.answer("4 close"), "4 no the queue wasn't taken back");
+        holder.undelivered();
+        HPX_EXPECT(holder.answer("5 close"), "5 no the queue wasn't taken back");
+        HPX_EXPECT(holder.answer("6 returned 2 x"), "6 ok");
+        holder.undelivered();
+        HPX_EXPECT(holder.answer("7 promise s1"), "7 no the queue isn't handed over");
+        HPX_EXPECT(holder.answer("8 close"), "8 ok");
+    }
+    {
         // failed halfway: no promise any more, and nothing touches the device
         TestDevice device;
         Holder holder(device, {"s1", "/tmp/a b/1.bin"});

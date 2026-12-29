@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -133,21 +135,28 @@ public:
         return take_line(line);
     }
 
-    void write_line(std::string line) {
+    // meanwhile() is called about once a second while nobody reads. False if nothing of the line reached the parent
+    template <typename Meanwhile>
+    bool write_line(std::string line, Meanwhile&& meanwhile) {
         line += '\n';
-        for (size_t at = 0; at != line.size() && !gone_;) {
-            const ssize_t n = ::write(answers_, line.data() + at, line.size() - at);
+        size_t at = 0;
+        while (at != line.size() && !gone_) {
+            // A pipe that is ready takes PIPE_BUF bytes without blocking
+            pollfd waiting = {answers_, POLLOUT, 0};
+            if (::poll(&waiting, 1, 1000) <= 0) {
+                meanwhile();
+                continue;
+            }
+            const ssize_t n = ::write(answers_, line.data() + at, std::min<size_t>(line.size() - at, PIPE_BUF));
             if (n > 0) {
                 at += static_cast<size_t>(n);
-            } else if (errno == EAGAIN) {
-                pollfd waiting = {answers_, POLLOUT, 0};
-                ::poll(&waiting, 1, 1000);
-            } else if (errno != EINTR) {
+            } else if (errno != EINTR && errno != EAGAIN) {
                 gone_ = true;
                 // what it still asked: a promise that nobody can end any more would keep the device open for nothing
                 pending_.clear();
             }
         }
+        return at != 0;
     }
 
 private:
@@ -174,21 +183,31 @@ private:
     std::_Exit(3);
 }
 
-// Returns once the device is closed. idle: what to do between two looks at the questions, and how long to wait for one
+// Returns once the device is closed. ready: the first line for the parent. idle: what to do between two looks at the
+// questions, and how long to wait for one
 template <typename Idle>
-void hold(Holder& holder, Parent& parent, const fs::path& dir, Idle&& idle) {
-    bool told = false;
-    while (holder.state() != Holder::State::closed) {
+void hold(
+    Holder& holder, Parent& parent, const InUse& in_use, const fs::path& dir, const std::string& ready, Idle&& idle) {
+    // also while an answer waits for a parent that doesn't read
+    const auto look_around = [&] {
+        in_use.refresh();
         std::error_code error;
         if (fs::exists(dir / "give-up", error)) {
             leave_open("told to give up");
         }
+    };
+    parent.write_line(ready, look_around);
+    bool told = false;
+    while (holder.state() != Holder::State::closed) {
+        look_around();
         const int wait_ms = idle();
         std::string question;
         if (parent.read_line(question, wait_ms)) {
             const std::string answer = holder.answer(question);
             say("\"" + question + "\": \"" + answer + "\"");
-            parent.write_line(answer);
+            if (!parent.write_line(answer, look_around)) {
+                holder.undelivered();
+            }
         } else if (parent.gone() && !told) {
             told = true;
             // Refused unless the queue is the runtime's or unused, with no promise out
@@ -238,7 +257,7 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
     std::optional<InUse> in_use;
     // Static, for the exit handler: whether a replayer may have the queue
     static bool handed_over = false;
-    bool opened = false;
+    bool known = false;  // whether the chip has finished what opening it has queued
     try {
         check_environment(simulator);
         fs::create_directories(argv[1]);
@@ -249,7 +268,6 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
         ignore_signals();
         in_use.emplace(simulator, dir);
         device = open_device();
-        opened = true;
         // tt-metal closes a device that is still open when the process exits, whoever calls exit(). Registered after
         // tt-metal's handler, so it runs before
         if (std::atexit([] {
@@ -261,12 +279,12 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
         }
         auto& card = *new Card(*device, dir);  // stays, as the device
         HandedOver first = card.hand_over();
+        known = true;
         const std::string ready = "0 ready 1 " + first.session;
         Holder holder(card, std::move(first));
         auto idle = make_idle(card.memory(), dir);
         handed_over = true;
-        parent.write_line(ready);
-        hold(holder, parent, dir, idle);
+        hold(holder, parent, *in_use, dir, ready, idle);
         handed_over = false;
         in_use->remove();
         std::fflush(nullptr);
@@ -282,13 +300,13 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
         say("FAILED: " + why);
         // Nobody else knows of the queue yet: the device can be closed
         device.reset();
-        if (opened) {
+        if (known) {
             in_use->remove();
         } else if (in_use) {
-            say("the device couldn't be opened, so nobody knows how the chip is; the file that says so stays: " +
+            say("opening the device or the first handover failed, so nobody knows how the chip is. This file stays: " +
                 in_use->path().string());
         }
-        parent.write_line("0 failed " + why);
+        parent.write_line("0 failed " + why, [] {});
         return 1;
     }
 }
