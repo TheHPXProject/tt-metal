@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: © 2026 TheHPXProject
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "journal.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+#include <tt_stl/assert.hpp>
+
+namespace tt::tt_metal::replay {
+
+namespace {
+
+constexpr uint32_t kMagic = 0x4c4a5254;  // "TRJL"
+constexpr size_t kSubDevices = DispatchSettings::DISPATCH_MESSAGE_ENTRIES;
+// magic, session (2), owner (5), number, given back, queue (2), fetch queue (3), marker (2), workers (3 for each
+// sub-device), checksum
+constexpr size_t kWords = 18 + 3 * kSubDevices;
+static_assert(kWords * sizeof(uint32_t) <= Journal::place_size_B);
+using Words = std::array<uint32_t, kWords>;
+
+// CRC-32 (as zlib's) of the words before the last. Not a sum: words that are partly old and partly new must not pass.
+uint32_t checksum(const Words& words) {
+    uint32_t crc = ~0u;
+    for (size_t i = 0; i + 1 < words.size(); ++i) {
+        for (uint32_t byte = 0; byte < 4; ++byte) {
+            crc ^= (words[i] >> (8 * byte)) & 0xffu;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc >> 1) ^ ((crc & 1u) != 0 ? 0xedb88320u : 0u);
+            }
+        }
+    }
+    return ~crc;
+}
+
+uint32_t place_address(const CommandQueueSettings& settings, uint32_t place) {
+    return settings.journal_addr + place * Journal::place_size_B;
+}
+
+}  // namespace
+
+Journal::Journal(DeviceMemory& memory, const CommandQueueSettings& settings, const QueueOwner& owner) :
+    memory_(memory), settings_(settings), owner_(owner) {
+    TT_FATAL(settings.journal_addr != 0, "The handover of CQ {} has no place for a journal", settings.cq_id);
+}
+
+void Journal::write(const JournalRecord& record) {
+    Words words{};
+    size_t n = 0;
+    const auto put = [&](uint32_t value) { words[n++] = value; };
+    put(kMagic);
+    put(static_cast<uint32_t>(settings_.session));
+    put(static_cast<uint32_t>(settings_.session >> 32));
+    put(owner_.node);
+    std::for_each(owner_.boot_id.begin(), owner_.boot_id.end(), put);
+    put(record.number);
+    put(record.given_back ? 1 : 0);
+    put(record.state.issue_fifo_wr_ptr);
+    put(record.state.issue_fifo_wr_toggle ? 1 : 0);
+    put(record.state.fetch_queue.write_ptr);
+    put(record.state.fetch_queue.fence);
+    put(record.state.fetch_queue.phase);
+    put(record.last_marker ? 1 : 0);
+    put(record.last_marker.value_or(0));
+    for (size_t i = 0; i < kSubDevices; ++i) {
+        put(record.workers.expected_num_workers_completed[i]);
+        put(record.workers.launch_message_buffer_state[i].get_mcast_wptr());
+        put(record.workers.launch_message_buffer_state[i].get_unicast_wptr());
+    }
+    TT_FATAL(n + 1 == words.size(), "A journal record has {} words, not {}", n + 1, words.size());
+    words[n] = checksum(words);
+    memory_.write(
+        settings_.dram_noc_x,
+        settings_.dram_noc_y,
+        place_address(settings_, record.number % 2),
+        words.data(),
+        sizeof(words));
+}
+
+std::optional<JournalRecord> Journal::read(uint32_t place) const {
+    Words words{};
+    memory_.read(
+        settings_.dram_noc_x, settings_.dram_noc_y, place_address(settings_, place), words.data(), sizeof(words));
+    if (words.back() != checksum(words)) {
+        return std::nullopt;
+    }
+    size_t n = 0;
+    const auto get = [&] { return words[n++]; };
+    bool ours = get() == kMagic;
+    ours = get() == static_cast<uint32_t>(settings_.session) && ours;
+    ours = get() == static_cast<uint32_t>(settings_.session >> 32) && ours;
+    ours = get() == owner_.node && ours;
+    for (uint32_t id : owner_.boot_id) {
+        ours = get() == id && ours;
+    }
+    if (!ours) {
+        return std::nullopt;
+    }
+    JournalRecord record;
+    record.number = get();
+    record.given_back = get() != 0;
+    record.state.issue_fifo_wr_ptr = get();
+    record.state.issue_fifo_wr_toggle = get() != 0;
+    record.state.fetch_queue.write_ptr = get();
+    record.state.fetch_queue.fence = get();
+    record.state.fetch_queue.phase = get();
+    const bool has_marker = get() != 0;
+    const uint32_t marker = get();
+    if (has_marker) {
+        record.last_marker = marker;
+    }
+    for (size_t i = 0; i < kSubDevices; ++i) {
+        record.workers.expected_num_workers_completed[i] = get();
+        record.workers.launch_message_buffer_state[i].set_mcast_wptr(get());
+        record.workers.launch_message_buffer_state[i].set_unicast_wptr(get());
+    }
+    if (record.number % 2 != place) {
+        return std::nullopt;
+    }
+    return record;
+}
+
+TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueOwner& owner, uint32_t time_limit_ms) {
+    using clock = std::chrono::steady_clock;
+    const auto& cq = handover.cq;
+    const auto& layout = cq.fetch_queue;
+    // What the decision below relies on: the prefetcher clears an entry that it takes, entries are written at once,
+    // and it moves through the queue by the same sizes as the writer.
+    TT_FATAL(!layout.cached && layout.entry_size_B == 4, "Can't take over a fetch queue of this kind");
+    TT_FATAL(
+        cq.issue_alignment != 0 && handover.device.replay.alignments.pcie % cq.issue_alignment == 0,
+        "Commands aligned to {} B don't fill an issue queue aligned to {} B",
+        handover.device.replay.alignments.pcie,
+        cq.issue_alignment);
+
+    const Journal journal(memory, cq, owner);
+    const std::array<std::optional<JournalRecord>, 2> places{journal.read(0), journal.read(1)};
+    TT_FATAL(
+        places[0].has_value() || places[1].has_value(),
+        "The journal of CQ {} has no record of this handover and program",
+        cq.cq_id);
+    const bool second = !places[0] || (places[1] && places[1]->number > places[0]->number);
+    const JournalRecord& last = *places[second ? 1 : 0];
+    const auto& before = places[second ? 0 : 1];
+    // The one before may be broken: then the program died while it wrote the next record there
+    TT_FATAL(
+        !before || before->number + 1 == last.number, "The journal of CQ {} has records that don't belong together", cq.cq_id);
+    TT_FATAL(!last.given_back, "CQ {} was given back", cq.cq_id);
+
+    const uint32_t write_ptr = last.state.fetch_queue.write_ptr;
+    TT_FATAL(
+        write_ptr > layout.base && write_ptr <= layout.limit && (write_ptr - layout.base) % layout.entry_size_B == 0,
+        "The journal of CQ {} names no entry of the fetch queue",
+        cq.cq_id);
+    const uint32_t entry_addr = write_ptr - layout.entry_size_B;
+    const uint32_t entry_before = (entry_addr == layout.base ? layout.limit : entry_addr) - layout.entry_size_B;
+
+    struct Seen {
+        uint32_t entry = 0;
+        uint32_t read_ptr = 0;
+    };
+    // The prefetcher clears the entry, then moves its read pointer to it. So the entry is read first: if it is clear
+    // because it was taken, the read pointer follows at once.
+    const auto look = [&] {
+        Seen seen;
+        memory.read(cq.prefetcher_noc_x, cq.prefetcher_noc_y, entry_addr, &seen.entry, sizeof(seen.entry));
+        memory.fence();
+        memory.read(cq.prefetcher_noc_x, cq.prefetcher_noc_y, cq.prefetch_q_rd_addr, &seen.read_ptr, sizeof(seen.read_ptr));
+        memory.fence();
+        return seen;
+    };
+    const auto start = clock::now();
+    const auto wait_for = [&](std::chrono::milliseconds time) {
+        const auto until = clock::now() + time;
+        do {
+            memory.yield();
+        } while (clock::now() < until);
+    };
+
+    while (true) {
+        const Seen seen = look();
+        if (seen.entry == 0 && seen.read_ptr == entry_addr) {
+            return {.record = last, .last_published = true};
+        }
+        if (seen.entry == 0 && seen.read_ptr == entry_before) {
+            // Never published, or the prefetcher is between its two writes just now
+            wait_for(std::chrono::milliseconds(1));
+            const Seen again = look();
+            if (again.entry == 0 && again.read_ptr == entry_before) {
+                TT_FATAL(before.has_value(), "The journal of CQ {} has lost the record that is needed", cq.cq_id);
+                return {.record = *before, .last_published = false};
+            }
+        }
+        TT_FATAL(
+            clock::now() - start < std::chrono::milliseconds(time_limit_ms),
+            "The prefetcher of CQ {} doesn't reach the last entry noted, at {:#x}: its read pointer is {:#x}",
+            cq.cq_id,
+            entry_addr,
+            seen.read_ptr);
+        memory.yield();
+    }
+}
+
+}  // namespace tt::tt_metal::replay

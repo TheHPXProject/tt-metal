@@ -4,6 +4,8 @@
 
 #include "command_queue.hpp"
 
+#include "journal.hpp"
+
 #include <cstring>
 
 #include <tt-metalium/utils/math.hpp>
@@ -46,6 +48,52 @@ CommandQueue::CommandQueue(DeviceMemory& memory, const CommandQueueSettings& set
         cq_interface_.issue_queue_base_16B(),
         cq_interface_.issue_fifo_limit,
         settings.cq_id);
+}
+
+CommandQueue::CommandQueue(
+    DeviceMemory& memory, const CommandQueueSettings& settings, const JournalRecord& record, const QueueOwner& owner) :
+    CommandQueue(memory, settings, record.state) {
+    TT_FATAL(!record.given_back, "CQ {} was given back", settings.cq_id);
+    last_marker_ = record.last_marker;
+    journal_ = std::make_unique<Journal>(memory, settings, owner);
+    record_ = std::make_unique<JournalRecord>(record);
+    // For a new handover the first record, which the first command needs as the one before it. After take_over() it is
+    // there already, and the same again.
+    journal_->write(*record_);
+    memory_.fence();
+}
+
+CommandQueue::~CommandQueue() = default;
+
+void CommandQueue::set_workers(const WorkerState& workers) {
+    if (record_) {
+        record_->workers = workers;
+    }
+}
+
+void CommandQueue::write_record() {
+    if (!journal_) {
+        return;
+    }
+    TT_FATAL(!record_->given_back, "CQ {} was given back", settings_.cq_id);
+    FetchQueueWriter after = fetch_queue_;
+    after.advance();
+    ++record_->number;
+    record_->state = state();
+    record_->state.fetch_queue = after.state();
+    record_->last_marker = last_marker_;
+    journal_->write(*record_);
+}
+
+void CommandQueue::close_journal() {
+    if (!journal_) {
+        return;
+    }
+    ++record_->number;
+    record_->state = state();
+    record_->given_back = true;
+    journal_->write(*record_);
+    memory_.fence();
 }
 
 void* CommandQueue::issue_queue_reserve(uint32_t cmd_size_B) {
@@ -100,7 +148,10 @@ void CommandQueue::fetch_queue_reserve_back() {
 
 void CommandQueue::fetch_queue_write(uint32_t command_size_B, bool stall_prefetcher) {
     const uint32_t entry = fetch_queue_.entry(command_size_B, stall_prefetcher);
-    // The prefetcher must not see the entry before the commands it points to.
+    // Here and not earlier: only now is there room for the entry. Before, the one of the last lap may still be there,
+    // taken already, and would be mistaken for this one.
+    write_record();
+    // The prefetcher must not see the entry before the commands it points to, nor before its record.
     memory_.fence();
     if (fetch_queue_.layout().entry_size_B == 2) {
         const auto entry16 = static_cast<uint16_t>(entry);
@@ -164,8 +215,9 @@ uint32_t CommandQueue::record_marker(const DeviceSettings& device, const WorkerS
         }
     }
     command_sequence.add_dispatch_write_linear<true, true>(0, bank->noc_xy, marker_address(), sizeof(marker), &marker);
-    publish(size_B);
     last_marker_ = marker;
+    set_workers(workers);
+    publish(size_B);
     return marker;
 }
 

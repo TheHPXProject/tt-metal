@@ -268,9 +268,13 @@ void CommandList::replay(CommandQueue& cq, WorkerState& workers) const {
         command_buffer_.num_pages,
         workers.expected_num_workers_completed,
         workers.launch_message_buffer_state);
-    cq.publish(size_B, /*stall_prefetcher=*/true);
+    // Known before the command is published, for the queue's journal
+    WorkerState after = workers;
     trace_dispatch::update_worker_state_after_replay(
-        worker_descriptors_, workers.launch_message_buffer_state, workers.expected_num_workers_completed);
+        worker_descriptors_, after.launch_message_buffer_state, after.expected_num_workers_completed);
+    cq.set_workers(after);
+    cq.publish(size_B, /*stall_prefetcher=*/true);
+    workers = after;
 }
 
 }  // namespace tt::tt_metal::replay

@@ -53,6 +53,7 @@ target_sources(
         command_queue.cpp
         command_list.cpp
         handover.cpp
+        journal.cpp
 )
 
 # The handover as a file (save_handover(), load_handover())
@@ -116,14 +117,17 @@ target_link_options(tt_metal_replay PRIVATE "LINKER:--no-undefined")
 if(TT_METAL_REPLAY_STANDALONE)
     include(install.cmake)
 
-    add_executable(replay_check check/replay_check.cpp)
-    target_link_libraries(replay_check PRIVATE tt_metal_replay)
-    # the library's headers include tt-metal's, as its sources do
-    target_include_directories(replay_check PRIVATE $<TARGET_PROPERTY:tt_metal_replay,INCLUDE_DIRECTORIES>)
-    target_link_libraries(
-        replay_check
-        PRIVATE
-            fmt::fmt-header-only
-            TT::STL
-    )
+    # journal_check needs no device: it takes a queue over from writers that die (check/journal_check.cpp)
+    foreach(check replay_check journal_check)
+        add_executable(${check} check/${check}.cpp)
+        target_link_libraries(${check} PRIVATE tt_metal_replay)
+        # the library's headers include tt-metal's, as its sources do
+        target_include_directories(${check} PRIVATE $<TARGET_PROPERTY:tt_metal_replay,INCLUDE_DIRECTORIES>)
+        target_link_libraries(
+            ${check}
+            PRIVATE
+                fmt::fmt-header-only
+                TT::STL
+        )
+    endforeach()
 endif()
