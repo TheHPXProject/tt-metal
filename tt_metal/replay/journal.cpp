@@ -165,7 +165,8 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
         write_ptr > layout.base && write_ptr <= layout.limit && (write_ptr - layout.base) % layout.entry_size_B == 0,
         "The journal of CQ {} names no entry of the fetch queue",
         cq.cq_id);
-    // A device that was opened again since has its write pointer somewhere else. Near the older record is right as
+    // A device that was opened again since usually has its write pointer somewhere else. Not always: that nobody has
+    // opened it is up to the caller. Near the older record is right as
     // well: whoever goes on from it moves the pointer before the next record is written.
     const SystemMemoryCQInterface queue(
         /*channel=*/0, cq.cq_id, cq.cq_size, cq.cq_start, cq.issue_alignment, cq.dram_base);
@@ -199,6 +200,25 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
         memory.fence();
         return seen;
     };
+    // Directly before the answer: everything it relies on is still as it was. Else somebody else uses the queue, for
+    // instance a host that has opened the device again meanwhile.
+    const auto check_unchanged = [&] {
+        for (uint32_t place = 0; place != 2; ++place) {
+            const auto now = journal.read(place);
+            TT_FATAL(
+                now.has_value() == places[place].has_value() &&
+                    (!now || (now->number == places[place]->number && now->given_back == places[place]->given_back)),
+                "The journal of CQ {} has changed meanwhile: somebody else uses the queue",
+                cq.cq_id);
+        }
+        uint32_t write_ptr_now = 0;
+        memory.read(
+            cq.dram_noc_x, cq.dram_noc_y, queue.offset + cq.issue_q_wr_addr, &write_ptr_now, sizeof(write_ptr_now));
+        TT_FATAL(
+            write_ptr_now == queue_write_ptr,
+            "The write pointer of CQ {} has moved meanwhile: somebody else uses the queue",
+            cq.cq_id);
+    };
     const auto start = clock::now();
     const auto wait_for = [&](std::chrono::milliseconds time) {
         const auto until = clock::now() + time;
@@ -210,6 +230,7 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
     while (true) {
         const Seen seen = look();
         if (seen.entry == 0 && seen.read_ptr == entry_addr) {
+            check_unchanged();
             return {.record = last, .last_published = true};
         }
         if (seen.entry == 0 && seen.read_ptr == entry_before) {
@@ -218,6 +239,7 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
             const Seen again = look();
             if (again.entry == 0 && again.read_ptr == entry_before) {
                 TT_FATAL(before.has_value(), "The journal of CQ {} has lost the record that is needed", cq.cq_id);
+                check_unchanged();
                 return {.record = *before, .last_published = false};
             }
         }

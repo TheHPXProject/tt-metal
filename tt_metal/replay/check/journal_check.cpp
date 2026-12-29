@@ -71,6 +71,9 @@ public:
     void yield() override {
         die_if_due();  // a writer can die while it waits, too
         ++words_written;
+        if (while_waiting) {
+            std::exchange(while_waiting, nullptr)();
+        }
         if (stuck) {
             return;  // take_over() has a time limit of its own
         }
@@ -106,7 +109,8 @@ public:
         set(kPrefetcherX, read_addr_, 0);
     }
 
-    std::optional<uint64_t> words_left;  // until the writer dies
+    std::function<void()> while_waiting;  // what somebody else does meanwhile, once
+    std::optional<uint64_t> words_left;   // until the writer dies
     uint64_t words_written = 0;          // and times waited
     bool stuck = false;                  // the prefetcher does nothing
     uint32_t speed = 0;  // steps at each access: 0 none (only in yield()), else up to this many, at random
@@ -208,6 +212,9 @@ void wait_for(Device& device, replay::CommandQueue& queue, uint32_t marker) {
     }
 }
 
+// Where the launch messages are after command number
+uint32_t launch_place(uint32_t number) { return (number * 3 + 1) % 8; }
+
 // A command of a size that depends on its number, so that the queue wraps in different places
 void put_command(replay::CommandQueue& queue, uint32_t number, replay::WorkerState& workers) {
     const uint32_t size = 64 * (1 + number * 7 % 23);
@@ -215,6 +222,7 @@ void put_command(replay::CommandQueue& queue, uint32_t number, replay::WorkerSta
     // as a replay does: every command here has one worker to wait for
     replay::WorkerState after = workers;
     ++after.expected_num_workers_completed[0];
+    after.launch_message_buffer_state[0].set_mcast_wptr(launch_place(number));
     queue.issue_queue_reserve(size);
     queue.cq_write(words.data(), size, queue.issue_queue_write_ptr());
     queue.set_workers(after);
@@ -223,6 +231,7 @@ void put_command(replay::CommandQueue& queue, uint32_t number, replay::WorkerSta
 }
 
 constexpr uint32_t kCommands = 40;
+constexpr uint32_t kRecordWords = 41;  // of a record in the journal
 
 // Commands first to kCommands - 1, with a marker after every fifth, waited for or not
 void put_commands(
@@ -297,6 +306,9 @@ struct Run {
             throw std::runtime_error(
                 "taken over with " + std::to_string(done) + " commands, the device has run " +
                 std::to_string(device.executed.size()));
+        }
+        if (taken.record.workers.launch_message_buffer_state[0].get_mcast_wptr() != launch_place(done - 1)) {
+            throw std::runtime_error("taken over with the wrong place of the launch messages");
         }
         put_commands(device, queue, handover, done, taken.record.workers);
     }
@@ -375,7 +387,7 @@ int main() {
         const auto dead_after_each_word = [words](uint32_t speed) {
             size_t deaths = 0;
             // the first record has to be whole: before that nothing is queued, and the handover is still good
-            for (uint64_t n = replay::Journal::place_size_B / 4; n < words && failures <= 10; ++n) {
+            for (uint64_t n = kRecordWords; n < words && failures <= 10; ++n) {
                 Run run(static_cast<uint32_t>(n) + 1, speed);
                 if (!dies(run.device, n, [&] { run.first_writer(); })) {
                     continue;
@@ -398,7 +410,7 @@ int main() {
             size_t takeovers = 0;
             for (uint32_t round = first_round; round != first_round + rounds && failures <= 10; ++round) {
                 Run run(round + 1, round % 5);
-                uint64_t n = replay::Journal::place_size_B / 4 + random() % words;
+                uint64_t n = kRecordWords + random() % words;
                 bool dead = dies(run.device, n, [&] { run.first_writer(); });
                 try {
                     for (int i = 0; dead && i != 4; ++i) {
@@ -456,6 +468,36 @@ int main() {
             // the pointer of a queue with other settings
             run.device.set(kDramX, kDramBase + run.handover.cq.issue_q_wr_addr, kDramBase >> 4);
         });
+        // The prefetcher has an entry left when the takeover starts, so that it waits
+        const auto meanwhile = [](Run& run, const std::function<void(Run&)>& change) {
+            const auto taken = replay::take_over(run.device, run.handover, owner, 1000);
+            replay::CommandQueue queue(run.device, run.handover.cq, taken.record, owner);
+            queue.record_marker(run.handover.device, taken.record.workers);
+            run.device.while_waiting = [&run, change] { change(run); };
+        };
+        refused("a journal that is cleared meanwhile", "changed meanwhile", [&](Run& run) {
+            meanwhile(run, [](Run& run) {
+                for (uint32_t i = 0; i < replay::Journal::size_B; i += 4) {
+                    run.device.set(kDramX, run.handover.cq.journal_addr + i, 0);
+                }
+            });
+        });
+        refused("a write pointer that moves meanwhile", "moved meanwhile", [&](Run& run) {
+            meanwhile(run, [](Run& run) {
+                const uint32_t address = kDramBase + run.handover.cq.issue_q_wr_addr;
+                run.device.set(kDramX, address, run.device.at(kDramX, address) + 4);
+            });
+        });
+        for (uint32_t place : {0u, 1u}) {
+            refused("a queue that was given back, one place written over", "given back", [place](Run& run) {
+                const auto taken = replay::take_over(run.device, run.handover, owner, 1000);
+                replay::CommandQueue queue(run.device, run.handover.cq, taken.record, owner);
+                wait_for(run.device, queue, queue.record_marker(run.handover.device, taken.record.workers));
+                queue.close_journal();
+                const uint32_t address = run.handover.cq.journal_addr + place * replay::Journal::place_size_B;
+                run.device.set(kDramX, address + 40, 1);
+            });
+        }
         refused("a queue without a journal", "no place", [](Run& run) { run.handover.cq.journal_addr = 0; });
         refused("a queue that was given back", "given back", [](Run& run) {
             const auto taken = replay::take_over(run.device, run.handover, owner, 1000);

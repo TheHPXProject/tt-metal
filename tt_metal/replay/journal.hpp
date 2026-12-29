@@ -80,7 +80,9 @@ struct TakenOver {
 };
 
 // Finds out where the program `owner` left the queue of this handover. Only reads. That program must have ended, and
-// its writes must have arrived: this can't be checked here, and two writers hang the device.
+// its writes must have arrived, and the host must not have opened the device again: this can't be checked here, and two
+// writers hang the device. After a new opening the records of the last one are still there until hand_over() clears
+// them, and the queue can be in the same place.
 //
 // Waits, in DeviceMemory::yield(), while the prefetcher works. Throws if that takes longer than time_limit_ms, or if
 // anything is in doubt. Then nobody may use the queue, and the device has to be opened again.

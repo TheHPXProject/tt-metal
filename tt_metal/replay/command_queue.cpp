@@ -89,11 +89,14 @@ void CommandQueue::close_journal() {
     if (!journal_) {
         return;
     }
-    ++record_->number;
     record_->state = state();
     record_->given_back = true;
-    journal_->write(*record_);
-    memory_.fence();
+    // In both places: the runtime uses this memory again and may write over one of them
+    for (int i = 0; i != 2; ++i) {
+        ++record_->number;
+        journal_->write(*record_);
+        memory_.fence();
+    }
 }
 
 void* CommandQueue::issue_queue_reserve(uint32_t cmd_size_B) {
@@ -123,6 +126,9 @@ void CommandQueue::issue_queue_push_back(uint32_t push_size_B) {
         cq_interface_.offset + settings_.issue_q_wr_addr,
         &wr_ptr_16B,
         sizeof(wr_ptr_16B));
+    // Not left to the fence before the entry: publish() may wait for room in between, and a fence may only cover the
+    // writes of the core it runs on, which can be another one after a wait.
+    memory_.fence();
 }
 
 void CommandQueue::wait_for_fetch_queue_space() {
