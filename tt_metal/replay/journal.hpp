@@ -26,10 +26,10 @@
 // Two places are used in turn, record n in place n % 2, so that a record is still there while the next one is written.
 namespace tt::tt_metal::replay {
 
-// Which program writes the queue: its host, and the boot of that host. A lock that shows that this program has ended
-// says so only on the same host, so take_over() refuses any other.
+// Where the program runs that writes the queue: the boot of its host, for instance Linux's
+// /proc/sys/kernel/random/boot_id, which is a different one on each host and after each boot. A lock that shows that
+// this program has ended says so only there, so take_over() refuses any other.
 struct QueueOwner {
-    uint32_t node = 0;
     std::array<uint32_t, 4> boot_id{};
 
     bool operator==(const QueueOwner&) const = default;
@@ -51,7 +51,7 @@ class Journal {
 public:
     // Bytes of each place
     static constexpr uint32_t place_size_B = 256;
-    // Bytes that the host reserves at CommandQueueSettings::journal_addr
+    // Bytes that the host reserves at CommandQueueSettings::journal_addr, and clears for each handover
     static constexpr uint32_t size_B = 2 * place_size_B;
 
     Journal(DeviceMemory& memory, const CommandQueueSettings& settings, const QueueOwner& owner);

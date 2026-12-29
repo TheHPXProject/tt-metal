@@ -11,6 +11,7 @@
 // Needs no device.
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <random>
@@ -192,7 +194,7 @@ replay::Handover make_handover() {
     return handover;
 }
 
-const replay::QueueOwner owner{.node = 3, .boot_id = {1, 2, 3, 4}};
+const replay::QueueOwner owner{.boot_id = {1, 2, 3, 4}};
 
 void wait_for(Device& device, replay::CommandQueue& queue, uint32_t marker) {
     for (int i = 0; !queue.marker_reached(marker); ++i) {
@@ -302,7 +304,7 @@ struct Run {
 
     replay::Handover handover;
     Device device;
-    static inline size_t published = 0, not_published = 0;
+    static inline std::atomic<size_t> published = 0, not_published = 0;
 };
 
 // Runs f, which dies after `words` words. Whether it did
@@ -318,7 +320,7 @@ bool dies(Device& device, uint64_t words, const std::function<void()>& f) {
     return died;
 }
 
-int failures = 0;
+std::atomic<int> failures = 0;  // the parts run at the same time
 
 void expect(bool ok, const std::string& what) {
     if (!ok) {
@@ -333,9 +335,7 @@ void refused(const std::string& what, const std::string& reason, const std::func
     dies(run.device, 3000, [&] { run.first_writer(); });
     change(run);
     replay::QueueOwner who = owner;
-    if (what == "another node") {
-        who.node = 0;
-    } else if (what == "another boot") {
+    if (what == "another host, or another boot") {
         who.boot_id[3] = 5;
     }
     try {
@@ -360,11 +360,11 @@ int main() {
             words = run.device.words_written - before;
         }
 
-        // Dead after each word, with prefetchers of different speed
-        size_t deaths = 0;
-        for (uint32_t speed : {0u, 1u, 4u}) {
+        // Dead after each word, with a prefetcher of this speed. Returns how often
+        const auto dead_after_each_word = [words](uint32_t speed) {
+            size_t deaths = 0;
             // the first record has to be whole: before that nothing is queued, and the handover is still good
-            for (uint64_t n = replay::Journal::place_size_B / 4; n < words; ++n) {
+            for (uint64_t n = replay::Journal::place_size_B / 4; n < words && failures <= 10; ++n) {
                 Run run(static_cast<uint32_t>(n) + 1, speed);
                 if (!dies(run.device, n, [&] { run.first_writer(); })) {
                     continue;
@@ -376,41 +376,54 @@ int main() {
                 } catch (const std::exception& e) {
                     expect(false, "speed " + std::to_string(speed) + ", dead after " + std::to_string(n) + " words: " + e.what());
                 }
-                if (failures > 10) {
-                    return 1;
+            }
+            return deaths;
+        };
+        // Several deaths one after the other, the next ones soon after the takeover. Returns the number of takeovers
+        const auto dead_several_times = [words](uint32_t first_round, uint32_t rounds) {
+            std::minstd_rand random(first_round + 7);
+            size_t takeovers = 0;
+            for (uint32_t round = first_round; round != first_round + rounds && failures <= 10; ++round) {
+                Run run(round + 1, round % 5);
+                uint64_t n = replay::Journal::place_size_B / 4 + random() % words;
+                bool dead = dies(run.device, n, [&] { run.first_writer(); });
+                try {
+                    for (int i = 0; dead && i != 4; ++i) {
+                        ++takeovers;
+                        n = random() % (i % 2 == 0 ? 300 : 3000);
+                        dead = dies(run.device, n, [&] { run.next_writer(); });
+                    }
+                    if (dead) {
+                        run.next_writer();
+                    }
+                    run.check();
+                } catch (const std::exception& e) {
+                    expect(false, "round " + std::to_string(round) + ": " + e.what());
                 }
             }
+            return takeovers;
+        };
+        std::vector<std::future<size_t>> once, several;
+        for (uint32_t speed : {0u, 1u, 4u}) {
+            once.push_back(std::async(std::launch::async, dead_after_each_word, speed));
         }
-        std::printf("dead once: %zu times, the last command published %zu times, not published %zu times\n", deaths,
-            Run::published, Run::not_published);
+        for (uint32_t first_round : {0u, 1000u, 2000u}) {
+            several.push_back(std::async(std::launch::async, dead_several_times, first_round, 1000u));
+        }
+        size_t deaths = 0, takeovers = 0;
+        for (auto& part : once) {
+            deaths += part.get();
+        }
+        for (auto& part : several) {
+            takeovers += part.get();
+        }
+        std::printf("dead once: %zu times; dead several times: %zu takeovers\n", deaths, takeovers);
+        std::printf("the last command noted was published %zu times, not published %zu times\n", Run::published.load(),
+            Run::not_published.load());
         expect(Run::published != 0 && Run::not_published != 0, "one of the two cases never came");
 
-        // Several deaths one after the other, the next ones soon after the takeover
-        std::minstd_rand random(7);
-        size_t takeovers = 0;
-        for (uint32_t round = 0; round != 3000 && failures <= 10; ++round) {
-            Run run(round + 1, round % 5);
-            uint64_t n = replay::Journal::place_size_B / 4 + random() % words;
-            bool dead = dies(run.device, n, [&] { run.first_writer(); });
-            try {
-                for (int i = 0; dead && i != 4; ++i) {
-                    ++takeovers;
-                    n = random() % (i % 2 == 0 ? 300 : 3000);
-                    dead = dies(run.device, n, [&] { run.next_writer(); });
-                }
-                if (dead) {
-                    run.next_writer();
-                }
-                run.check();
-            } catch (const std::exception& e) {
-                expect(false, "round " + std::to_string(round) + ": " + e.what());
-            }
-        }
-        std::printf("dead several times: %zu takeovers\n", takeovers);
-
         // What may not be taken over
-        refused("another node", "no record", [](Run&) {});
-        refused("another boot", "no record", [](Run&) {});
+        refused("another host, or another boot", "no record", [](Run&) {});
         refused("another session", "no record", [](Run& run) { ++run.handover.cq.session; });
         refused("a cleared journal", "no record", [](Run& run) {
             for (uint32_t i = 0; i < replay::Journal::size_B; i += 4) {

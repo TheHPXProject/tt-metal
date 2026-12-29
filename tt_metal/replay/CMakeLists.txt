@@ -117,6 +117,7 @@ target_link_options(tt_metal_replay PRIVATE "LINKER:--no-undefined")
 if(TT_METAL_REPLAY_STANDALONE)
     include(install.cmake)
 
+    find_package(Threads REQUIRED)
     # journal_check needs no device: it takes a queue over from writers that die (check/journal_check.cpp)
     foreach(check replay_check journal_check)
         add_executable(${check} check/${check}.cpp)
@@ -128,6 +129,7 @@ if(TT_METAL_REPLAY_STANDALONE)
             PRIVATE
                 fmt::fmt-header-only
                 TT::STL
+                Threads::Threads
         )
     endforeach()
 endif()

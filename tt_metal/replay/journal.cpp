@@ -15,9 +15,9 @@ namespace {
 
 constexpr uint32_t kMagic = 0x4c4a5254;  // "TRJL"
 constexpr size_t kSubDevices = DispatchSettings::DISPATCH_MESSAGE_ENTRIES;
-// magic, session (2), owner (5), number, given back, queue (2), fetch queue (3), marker (2), workers (3 for each
+// magic, session (2), owner (4), number, given back, queue (2), fetch queue (3), marker (2), workers (3 for each
 // sub-device), checksum
-constexpr size_t kWords = 18 + 3 * kSubDevices;
+constexpr size_t kWords = 17 + 3 * kSubDevices;
 static_assert(kWords * sizeof(uint32_t) <= Journal::place_size_B);
 using Words = std::array<uint32_t, kWords>;
 
@@ -53,7 +53,6 @@ void Journal::write(const JournalRecord& record) {
     put(kMagic);
     put(static_cast<uint32_t>(settings_.session));
     put(static_cast<uint32_t>(settings_.session >> 32));
-    put(owner_.node);
     std::for_each(owner_.boot_id.begin(), owner_.boot_id.end(), put);
     put(record.number);
     put(record.given_back ? 1 : 0);
@@ -91,7 +90,6 @@ std::optional<JournalRecord> Journal::read(uint32_t place) const {
     bool ours = get() == kMagic;
     ours = get() == static_cast<uint32_t>(settings_.session) && ours;
     ours = get() == static_cast<uint32_t>(settings_.session >> 32) && ours;
-    ours = get() == owner_.node && ours;
     for (uint32_t id : owner_.boot_id) {
         ours = get() == id && ours;
     }
