@@ -51,8 +51,12 @@ class Journal {
 public:
     // Bytes of each place
     static constexpr uint32_t place_size_B = 256;
+    // Behind the two places, room for a note of the program that uses the queue, for whoever takes it over: what it has
+    // in the device's memory, for instance. This library never writes there.
+    static constexpr uint32_t note_offset_B = 2 * place_size_B;
+    static constexpr uint32_t note_size_B = 512;
     // Bytes that the host reserves at CommandQueueSettings::journal_addr, and clears for each handover
-    static constexpr uint32_t size_B = 2 * place_size_B;
+    static constexpr uint32_t size_B = note_offset_B + note_size_B;
 
     Journal(DeviceMemory& memory, const CommandQueueSettings& settings, const QueueOwner& owner);
 
