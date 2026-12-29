@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// journal_check: takes a command queue over from a writer that died, after each of the 32-bit words it writes and each time it waits, and
-// checks that the device still runs every command once, in order, and whole. The device is a model of the part that
-// matters: the prefetcher takes entries from its fetch queue as cq_prefetch.cpp does (it clears the entry, then moves
-// its read pointer, as two steps), follows the issue queue by the sizes in the entries, and runs commands of two
-// kinds: numbered ones of this test, and the markers of CommandQueue::record_marker().
+// journal_check: takes a command queue over from a writer that died, after each of the 32-bit words it writes and each
+// time it waits, and checks that the device still runs every command once, in order, and whole. The device is a model
+// of the part that matters: the prefetcher takes entries from its fetch queue as cq_prefetch.cpp does (it clears the
+// entry, then moves its read pointer, as two steps), follows the issue queue by the sizes in the entries, and runs
+// commands of two kinds: numbered ones of this test, and the markers of CommandQueue::record_marker().
 //
 // Needs no device.
 
@@ -55,6 +55,7 @@ public:
             uint32_t word = 0;
             std::memcpy(&word, static_cast<const char*>(src) + i, 4);
             memory_[{x, address + i}] = word;
+            waited_ = 0;
             ++words_written;
         }
         run_some();
@@ -71,7 +72,11 @@ public:
         die_if_due();  // a writer can die while it waits, too
         ++words_written;
         if (stuck) {
-            return;
+            return;  // take_over() has a time limit of its own
+        }
+        // CommandQueue waits for room without a limit
+        if (++waited_ == 100000) {
+            throw std::runtime_error("a wait that never ends");
         }
         step();
     }
@@ -102,8 +107,8 @@ public:
     }
 
     std::optional<uint64_t> words_left;  // until the writer dies
-    uint64_t words_written = 0;  // and times waited
-    bool stuck = false;  // the prefetcher does nothing
+    uint64_t words_written = 0;          // and times waited
+    bool stuck = false;                  // the prefetcher does nothing
     uint32_t speed = 0;  // steps at each access: 0 none (only in yield()), else up to this many, at random
 
     uint32_t read_addr_ = kFetchBase;
@@ -161,6 +166,7 @@ private:
     std::map<std::pair<uint32_t, uint64_t>, uint32_t> memory_;
     std::minstd_rand random_;
     uint32_t taken_ = 0;
+    uint32_t waited_ = 0;  // since the last word written
     std::deque<std::vector<uint32_t>> fetched_;
 };
 
@@ -197,10 +203,7 @@ replay::Handover make_handover() {
 const replay::QueueOwner owner{.boot_id = {1, 2, 3, 4}};
 
 void wait_for(Device& device, replay::CommandQueue& queue, uint32_t marker) {
-    for (int i = 0; !queue.marker_reached(marker); ++i) {
-        if (i == 100000) {
-            throw std::runtime_error("a marker that is never reached");
-        }
+    while (!queue.marker_reached(marker)) {
         device.yield();
     }
 }
@@ -223,7 +226,11 @@ constexpr uint32_t kCommands = 40;
 
 // Commands first to kCommands - 1, with a marker after every fifth, waited for or not
 void put_commands(
-    Device& device, replay::CommandQueue& queue, const replay::Handover& handover, uint32_t first, replay::WorkerState workers) {
+    Device& device,
+    replay::CommandQueue& queue,
+    const replay::Handover& handover,
+    uint32_t first,
+    replay::WorkerState workers) {
     for (uint32_t i = first; i != kCommands; ++i) {
         put_command(queue, i, workers);
         if (i % 5 == 4) {
@@ -275,7 +282,8 @@ struct Run {
     }
 
     void first_writer() {
-        replay::CommandQueue queue(device, handover.cq, {.state = handover.cq_state, .workers = handover.workers}, owner);
+        replay::CommandQueue queue(
+            device, handover.cq, {.state = handover.cq_state, .workers = handover.workers}, owner);
         put_commands(device, queue, handover, 1, handover.workers);
     }
     void next_writer() {
@@ -286,7 +294,8 @@ struct Run {
         // everything that was published has run, and nothing else
         const uint32_t done = taken.record.workers.expected_num_workers_completed[0];
         if (device.executed.size() != done) {
-            throw std::runtime_error("taken over with " + std::to_string(done) + " commands, the device has run " +
+            throw std::runtime_error(
+                "taken over with " + std::to_string(done) + " commands, the device has run " +
                 std::to_string(device.executed.size()));
         }
         put_commands(device, queue, handover, done, taken.record.workers);
@@ -342,7 +351,9 @@ void refused(const std::string& what, const std::string& reason, const std::func
         replay::take_over(run.device, run.handover, who, 50);
         expect(false, what + ": taken over");
     } catch (const std::exception& e) {
-        expect(std::string(e.what()).find(reason) != std::string::npos, what + ": refused for another reason: " + e.what());
+        expect(
+            std::string(e.what()).find(reason) != std::string::npos,
+            what + ": refused for another reason: " + e.what());
     }
 }
 
@@ -374,7 +385,9 @@ int main() {
                     run.next_writer();
                     run.check();
                 } catch (const std::exception& e) {
-                    expect(false, "speed " + std::to_string(speed) + ", dead after " + std::to_string(n) + " words: " + e.what());
+                    expect(
+                        false,
+                        "speed " + std::to_string(speed) + ", dead after " + std::to_string(n) + " words: " + e.what());
                 }
             }
             return deaths;
@@ -418,7 +431,9 @@ int main() {
             takeovers += part.get();
         }
         std::printf("dead once: %zu times; dead several times: %zu takeovers\n", deaths, takeovers);
-        std::printf("the last command noted was published %zu times, not published %zu times\n", Run::published.load(),
+        std::printf(
+            "the last command noted was published %zu times, not published %zu times\n",
+            Run::published.load(),
             Run::not_published.load());
         expect(Run::published != 0 && Run::not_published != 0, "one of the two cases never came");
 

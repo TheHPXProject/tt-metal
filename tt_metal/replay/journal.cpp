@@ -144,7 +144,9 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
     const auto& before = places[second ? 0 : 1];
     // The one before may be broken: then the program died while it wrote the next record there
     TT_FATAL(
-        !before || before->number + 1 == last.number, "The journal of CQ {} has records that don't belong together", cq.cq_id);
+        !before || before->number + 1 == last.number,
+        "The journal of CQ {} has records that don't belong together",
+        cq.cq_id);
     TT_FATAL(!last.given_back, "CQ {} was given back", cq.cq_id);
 
     const uint32_t write_ptr = last.state.fetch_queue.write_ptr;
@@ -165,7 +167,8 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
         Seen seen;
         memory.read(cq.prefetcher_noc_x, cq.prefetcher_noc_y, entry_addr, &seen.entry, sizeof(seen.entry));
         memory.fence();
-        memory.read(cq.prefetcher_noc_x, cq.prefetcher_noc_y, cq.prefetch_q_rd_addr, &seen.read_ptr, sizeof(seen.read_ptr));
+        memory.read(
+            cq.prefetcher_noc_x, cq.prefetcher_noc_y, cq.prefetch_q_rd_addr, &seen.read_ptr, sizeof(seen.read_ptr));
         memory.fence();
         return seen;
     };

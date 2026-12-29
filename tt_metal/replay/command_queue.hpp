@@ -82,7 +82,10 @@ public:
     // record.state is where the queue starts: with a new handover its state, workers and number 0, else what
     // take_over() returned.
     CommandQueue(
-        DeviceMemory& memory, const CommandQueueSettings& settings, const JournalRecord& record, const QueueOwner& owner);
+        DeviceMemory& memory,
+        const CommandQueueSettings& settings,
+        const JournalRecord& record,
+        const QueueOwner& owner);
     ~CommandQueue() override;
 
     void* issue_queue_reserve(uint32_t cmd_size_B) override;
