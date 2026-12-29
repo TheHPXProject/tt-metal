@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -369,6 +371,96 @@ void refused(const std::string& what, const std::string& reason, const std::func
     }
 }
 
+// What the host accepts: the state the last writer noted when it gave the queue back, and nothing else
+void given_back_to_the_host() {
+    const auto throws = [](const std::function<void()>& f) {
+        try {
+            f();
+            return false;
+        } catch (const std::exception&) {
+            return true;
+        }
+    };
+    Run run(1, 0);
+    auto& handover = run.handover;
+    for (uint32_t i = 0; i < replay::Journal::size_B; i += 4) {
+        run.device.set(kDramX, handover.cq.journal_addr + i, 0);
+    }
+    const uint32_t write_ptr_address = kDramBase + handover.cq.issue_q_wr_addr;
+    run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr);
+    expect(replay::is_unused(run.device, handover), "a queue nobody has used is unused");
+    expect(
+        throws([&] { replay::check_given_back(run.device, handover, handover); }), "an unused queue wasn't given back");
+    run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr + 4);
+    expect(throws([&] { replay::is_unused(run.device, handover); }), "moved, but without a journal");
+    run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr);
+
+    run.first_writer();
+    expect(!replay::is_unused(run.device, handover), "a queue somebody has used isn't unused");
+    const auto taken = replay::take_over(run.device, handover, owner, 1000);
+    replay::Handover back = handover;
+    {
+        replay::CommandQueue queue(run.device, handover.cq, taken.record, owner);
+        wait_for(run.device, queue, queue.record_marker(handover.device, taken.record.workers));
+        back.cq_state = queue.state();
+        back.workers = taken.record.workers;
+        expect(
+            throws([&] { replay::check_given_back(run.device, handover, back); }),
+            "the right place, but not given back");
+        queue.close_journal();
+    }
+    const auto accepted = [&](const replay::Handover& file) {
+        return !throws([&] { replay::check_given_back(run.device, handover, file); });
+    };
+    expect(accepted(back), "what the writer left");
+
+    // each part of the state, wrong by one
+    std::vector<replay::Handover> wrong(7 + 3 * back.workers.launch_message_buffer_state.size(), back);
+    ++wrong[0].cq_state.issue_fifo_wr_ptr;
+    wrong[1].cq_state.issue_fifo_wr_toggle = !back.cq_state.issue_fifo_wr_toggle;
+    wrong[2].cq_state.fetch_queue.write_ptr ^= 4;
+    ++wrong[3].cq_state.fetch_queue.fence;
+    wrong[4].cq_state.fetch_queue.phase ^= 1;
+    ++wrong[5].cq.session;
+    ++wrong[6].device.dram_alignment;
+    for (size_t i = 0; i != back.workers.launch_message_buffer_state.size(); ++i) {
+        ++wrong[7 + 3 * i].workers.expected_num_workers_completed[i];
+        auto& mcast = wrong[8 + 3 * i].workers.launch_message_buffer_state[i];
+        mcast.set_mcast_wptr(mcast.get_mcast_wptr() ^ 1);
+        auto& unicast = wrong[9 + 3 * i].workers.launch_message_buffer_state[i];
+        unicast.set_unicast_wptr(unicast.get_unicast_wptr() ^ 1);
+    }
+    for (size_t i = 0; i != wrong.size(); ++i) {
+        expect(!accepted(wrong[i]), "a file with a wrong state, " + std::to_string(i));
+    }
+    // A damaged file: each bit of it once. What is accepted has to say the same, as with a bit of the padding
+    const auto bytes_of = [](const replay::Handover& handover) {
+        std::ostringstream out;
+        replay::save_handover(handover, out);
+        return out.str();
+    };
+    const std::string good = bytes_of(back);
+    for (size_t bit = 0; bit != 8 * good.size(); ++bit) {
+        std::string damaged = good;
+        damaged[bit / 8] = static_cast<char>(damaged[bit / 8] ^ (1 << bit % 8));
+        std::optional<replay::Handover> file;
+        if (!throws([&] {
+                file = replay::load_handover({reinterpret_cast<const std::byte*>(damaged.data()), damaged.size()});
+            }) &&
+            accepted(*file)) {
+            expect(bytes_of(*file) == good, "a file with bit " + std::to_string(bit) + " changed");
+        }
+    }
+    // One place written over is enough, none isn't
+    const auto spoil = [&](uint32_t place) {
+        run.device.set(kDramX, handover.cq.journal_addr + place * replay::Journal::place_size_B + 40, 12345);
+    };
+    spoil(0);
+    expect(accepted(back), "one of the two notes is enough");
+    spoil(1);
+    expect(!accepted(back), "without a note");
+}
+
 }  // namespace
 
 int main() {
@@ -498,6 +590,7 @@ int main() {
                 run.device.set(kDramX, address + 40, 1);
             });
         }
+        given_back_to_the_host();
         refused("a queue without a journal", "no place", [](Run& run) { run.handover.cq.journal_addr = 0; });
         refused("a queue that was given back", "given back", [](Run& run) {
             const auto taken = replay::take_over(run.device, run.handover, owner, 1000);

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sstream>
+#include <vector>
 
 #include <tt_stl/assert.hpp>
 
@@ -89,7 +91,13 @@ void Journal::write(const JournalRecord& record) {
         sizeof(words));
 }
 
-std::optional<JournalRecord> Journal::read(uint32_t place) const {
+std::optional<JournalRecord> Journal::read(uint32_t place) const { return read(place, /*any_owner=*/false); }
+
+std::optional<JournalRecord> Journal::read_of_any_owner(uint32_t place) const {
+    return read(place, /*any_owner=*/true);
+}
+
+std::optional<JournalRecord> Journal::read(uint32_t place, bool any_owner) const {
     Words words{};
     memory_.read(
         settings_.dram_noc_x, settings_.dram_noc_y, place_address(settings_, place), words.data(), sizeof(words));
@@ -102,7 +110,7 @@ std::optional<JournalRecord> Journal::read(uint32_t place) const {
     ours = get() == static_cast<uint32_t>(settings_.session) && ours;
     ours = get() == static_cast<uint32_t>(settings_.session >> 32) && ours;
     for (uint32_t id : owner_.boot_id) {
-        ours = get() == id && ours;
+        ours = (get() == id || any_owner) && ours;
     }
     if (!ours) {
         return std::nullopt;
@@ -251,6 +259,49 @@ TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueO
             seen.read_ptr);
         memory.yield();
     }
+}
+
+bool is_unused(DeviceMemory& memory, const Handover& handover) {
+    const auto& cq = handover.cq;
+    TT_FATAL(cq.journal_addr != 0, "The handover of CQ {} has no place for a journal", cq.cq_id);
+    std::vector<uint32_t> words(Journal::size_B / sizeof(uint32_t), 1);
+    memory.read(cq.dram_noc_x, cq.dram_noc_y, cq.journal_addr, words.data(), Journal::size_B);
+    if (std::any_of(words.begin(), words.end(), [](uint32_t word) { return word != 0; })) {
+        return false;
+    }
+    check_queue(memory, handover);
+    return true;
+}
+
+void check_given_back(DeviceMemory& memory, const Handover& handed_over, const Handover& back) {
+    const auto& cq = handed_over.cq;
+    TT_FATAL(same_device(handed_over, back), "What came back is of another device, queue or session");
+    check_queue(memory, back);
+
+    // close_journal() notes it in both places. One is enough, but they must not say different things
+    const Journal journal(memory, cq, QueueOwner{});
+    const auto file = [](const Handover& handover) {
+        std::ostringstream out;
+        save_handover(handover, out);
+        return out.str();
+    };
+    bool noted = false;
+    for (uint32_t place = 0; place != 2; ++place) {
+        const auto record = journal.read_of_any_owner(place);
+        if (!record) {
+            continue;
+        }
+        TT_FATAL(record->given_back, "The journal of CQ {} doesn't say that it was given back", cq.cq_id);
+        Handover on_device = back;
+        on_device.cq_state = record->state;
+        on_device.workers = record->workers;
+        TT_FATAL(
+            file(on_device) == file(back),
+            "What came back for CQ {} isn't what its journal says: the file is damaged, or of another time",
+            cq.cq_id);
+        noted = true;
+    }
+    TT_FATAL(noted, "The journal of CQ {} doesn't say that it was given back", cq.cq_id);
 }
 
 }  // namespace tt::tt_metal::replay

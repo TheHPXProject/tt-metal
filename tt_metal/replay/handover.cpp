@@ -4,7 +4,11 @@
 
 #include "handover.hpp"
 
+#include <array>
+#include <fstream>
+#include <iterator>
 #include <ostream>
+#include <sstream>
 #include <vector>
 
 #include <flatbuffers/flatbuffers.h>
@@ -208,6 +212,69 @@ Handover load_handover(ttsl::Span<const std::byte> file) {
         handover.workers.launch_message_buffer_state[i].set_unicast_wptr(unicast[i]);
     }
     return handover;
+}
+
+Handover read_handover(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    TT_FATAL(static_cast<bool>(file), "Can't open the handover {}", path);
+    const std::vector<char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    return load_handover({reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()});
+}
+
+bool same_device(const Handover& a, const Handover& b) {
+    // As files, so that a setting that is added is compared as well
+    const auto file = [&a](const Handover& handover) {
+        Handover same = handover;
+        same.cq_state = a.cq_state;
+        same.workers = a.workers;
+        std::ostringstream out;
+        save_handover(same, out);
+        return out.str();
+    };
+    return file(a) == file(b);
+}
+
+std::pair<uint64_t, uint64_t> queue_region(const CommandQueueSettings& cq) {
+    const uint64_t begin = cq.dram_base + uint64_t{cq.cq_id} * cq.cq_size;
+    return {begin, begin + cq.cq_size};
+}
+
+void check_queue(DeviceMemory& memory, const Handover& handover) {
+    const auto& cq = handover.cq;
+    uint32_t on_device = 0;
+    memory.read(
+        cq.dram_noc_x, cq.dram_noc_y, queue_region(cq).first + cq.issue_q_wr_addr, &on_device, sizeof(on_device));
+    TT_FATAL(
+        on_device == handover.cq_state.issue_fifo_wr_ptr,
+        "The write pointer of CQ {} is {}, the handover says {}: it is an old one, the host has to hand the queue over "
+        "again",
+        cq.cq_id,
+        on_device,
+        handover.cq_state.issue_fifo_wr_ptr);
+}
+
+void check_banks(const Handover& handover) {
+    // Translated coordinates (UMD's blackhole_coordinate_manager.cpp) put channels 0 to 3 at x = 17, and 4 to 7 at
+    // x = 18, from y = 12 on with 3 ports each
+    constexpr uint32_t free_x = 17, first_y = 12, ports = 3, channels = 4;
+    const auto channel_of = [](uint32_t x, uint32_t y) {
+        TT_FATAL(
+            x == free_x && y >= first_y && y < first_y + channels * ports,
+            "The handover names the DRAM core ({}, {}), which isn't one of channels 0 to 3: the others belong to the "
+            "nodes' Linux, open the device with TT_METAL_RESERVED_DRAM_CHANNELS=4,5,6,7",
+            x,
+            y);
+        return (y - first_y) / ports;
+    };
+    const auto& banks = handover.device.dram_banks;
+    TT_FATAL(!banks.empty(), "The handover names no DRAM banks");
+    std::array<bool, channels> seen{};
+    for (const auto& bank : banks) {
+        bool& this_one = seen[channel_of(bank.noc_x, bank.noc_y)];
+        TT_FATAL(!this_one, "The handover names a DRAM channel twice");
+        this_one = true;
+    }
+    channel_of(handover.cq.dram_noc_x, handover.cq.dram_noc_y);
 }
 
 }  // namespace tt::tt_metal::replay

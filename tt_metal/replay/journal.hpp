@@ -65,8 +65,12 @@ public:
 
     // The record in a place, if it is whole, and of this session and owner.
     std::optional<JournalRecord> read(uint32_t place) const;
+    // The same of any owner: for the host, which doesn't know on which node the queue was used
+    std::optional<JournalRecord> read_of_any_owner(uint32_t place) const;
 
 private:
+    std::optional<JournalRecord> read(uint32_t place, bool any_owner) const;
+
     DeviceMemory& memory_;
     CommandQueueSettings settings_;
     QueueOwner owner_;
@@ -90,5 +94,15 @@ struct TakenOver {
 // To go on: CommandQueue(memory, handover.cq, taken.record, owner), then a marker, and nothing else may be written to
 // the device until it is reached. Only then has everything run that the earlier program queued.
 TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueOwner& owner, uint32_t time_limit_ms);
+
+// For the host, before it takes a queue back or closes the device. Both only read, and nobody may be using the queue.
+//
+// Whether nobody has used the queue since it was handed over: the journal is still clear, which its first user writes
+// before the first command. Throws if it is clear but the queue has moved.
+bool is_unused(DeviceMemory& memory, const Handover& handover);
+// Throws unless `back`, which came back for the handover `handed_over`, says what the replayer noted on the device when
+// it gave the queue back. The file can be damaged or mixed up on its way, and going on from a wrong place can hang the
+// device. A replayer without a journal is refused.
+void check_given_back(DeviceMemory& memory, const Handover& handed_over, const Handover& back);
 
 }  // namespace tt::tt_metal::replay
