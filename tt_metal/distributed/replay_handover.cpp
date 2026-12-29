@@ -4,6 +4,9 @@
 
 #include "replay_handover.hpp"
 
+#include <array>
+#include <random>
+
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -17,6 +20,7 @@
 #include "impl/trace/dispatch.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/replay/journal.hpp"
 
 namespace tt::tt_metal::replay {
 
@@ -80,6 +84,24 @@ Handover hand_over(distributed::MeshDevice& mesh_device, uint8_t cq_id) {
         slot_size / 2 >= sizeof(uint32_t) && marker_addr % hal.get_write_alignment(HalMemType::DRAM) == 0,
         "No room for a marker the dispatcher can write, in a slot of {} B",
         slot_size);
+    // The replayer's journal, at the end of the completion queue: a replayer reads nothing back, so nobody writes there
+    // until the queue is taken back, and what the runtime had there it has read (finish() above).
+    const SystemMemoryCQInterface& interface = cq.cq_interface();
+    const uint32_t journal_addr = (interface.completion_fifo_limit << 4) - Journal::size_B;
+    TT_FATAL(
+        interface.command_completion_region_size >= Journal::size_B &&
+            journal_addr % hal.get_alignment(HalMemType::DRAM) == 0,
+        "No room for a journal in a completion queue of {} B",
+        interface.command_completion_region_size);
+    // Records of an earlier handover must not be there any more, and the new session tells them apart as well
+    const std::array<uint32_t, Journal::size_B / sizeof(uint32_t)> cleared{};
+    auto& cluster = backing.env().get_cluster();
+    const uint32_t dram_channel = allocator->get_dram_channel_from_bank_id(CqBacking::kDramBankId);
+    cluster.write_dram_vec(cleared.data(), sizeof(cleared), device->id(), dram_channel, journal_addr);
+    cluster.dram_barrier(device->id());
+    std::random_device random;
+    const uint64_t session = uint64_t{random()} << 32 | random();
+
     handover.cq = CommandQueueSettings{
         .cq_id = cq_id,
         .dram_noc_x = cq_bank.noc_x,
@@ -94,6 +116,8 @@ Handover hand_over(distributed::MeshDevice& mesh_device, uint8_t cq_id) {
         .fetch_queue = fetch_queue.layout,
         .prefetch_q_rd_addr = mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::PREFETCH_Q_RD, cq_id),
         .marker_addr = marker_addr,
+        .journal_addr = journal_addr,
+        .session = session,
     };
 
     // Where the runtime left the queue and the workers.

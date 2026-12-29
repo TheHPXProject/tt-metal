@@ -64,6 +64,9 @@ table CommandQueueSettings {
     prefetch_q_rd_addr:uint;
     // 0 in files of older versions: the replayer can't wait for its replays then
     marker_addr:uint;
+    // 0 in files of older versions: no journal
+    journal_addr:uint;
+    session:ulong;
 }
 
 table CommandQueueState {
