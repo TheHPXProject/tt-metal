@@ -43,7 +43,10 @@ bool range_contains(const fb::CommandListDeviceRange* range, const std::vector<u
 }  // namespace
 
 CommandList::CommandList(
-    ttsl::Span<const std::byte> image, const DeviceSettings& device, std::vector<uint32_t> device_coord) :
+    ttsl::Span<const std::byte> image,
+    const DeviceSettings& device,
+    std::vector<uint32_t> device_coord,
+    std::optional<uint64_t> command_buffer_address) :
     device_(device) {
     const auto* data = reinterpret_cast<const uint8_t*>(image.data());
     ::flatbuffers::Verifier verifier(data, image.size());
@@ -73,9 +76,15 @@ CommandList::CommandList(
         device_.dram_alignment);
     const auto& command_buffer = *list.command_buffer();
     command_buffer_ = {
-        .address = command_buffer.address(),
+        .address = command_buffer_address.value_or(command_buffer.address()),
         .page_size = command_buffer.page_size(),
         .num_pages = command_buffer.num_pages()};
+    TT_FATAL(
+        command_buffer_.address % device_.dram_alignment == 0 &&
+            command_buffer_.address <= std::numeric_limits<uint32_t>::max(),
+        "Command buffer at {:#x}, not aligned to {} B, or beyond what the replay command addresses",
+        command_buffer_.address,
+        device_.dram_alignment);
     TT_FATAL(
         command_buffer_.page_size != 0 && command_buffer_.page_size % window_size_ == 0,
         "Command buffer pages of {} B don't hold whole patch windows of {} B",
@@ -225,12 +234,22 @@ void CommandList::write_buffer(DeviceMemory& memory, const Buffer& buffer, const
     }
 }
 
-void CommandList::write_to_device(DeviceMemory& memory) const {
-    for (const auto& [buffer, words] : binaries_) {
-        write_buffer(memory, buffer, words);
+void CommandList::write_to_device(DeviceMemory& memory, bool with_binaries) const {
+    TT_FATAL(has_host_copies_, "Command list without its host copies can't be written to the device");
+    if (with_binaries) {
+        for (const auto& [buffer, words] : binaries_) {
+            write_buffer(memory, buffer, words);
+        }
     }
     write_buffer(memory, command_buffer_, stream_);
     memory.fence();
+}
+
+void CommandList::release_host_copies() {
+    has_host_copies_ = false;
+    // clear() and an assignment of {} would keep the memory
+    decltype(stream_)().swap(stream_);
+    decltype(binaries_)().swap(binaries_);
 }
 
 void CommandList::update_args(CommandQueue& cq, const ArgPatch& patch) {
@@ -283,10 +302,6 @@ void CommandList::update_args(CommandQueue& cq, const ArgPatch& patch) {
 
 void CommandList::replay(CommandQueue& cq, WorkerState& workers) const {
     TT_FATAL(cq.settings().cq_id == cq_id_, "Command list built for CQ {}, replayed on CQ {}", cq_id_, cq.settings().cq_id);
-    TT_FATAL(
-        command_buffer_.address <= std::numeric_limits<uint32_t>::max(),
-        "Command buffer at {:#x}, beyond what the replay command addresses",
-        command_buffer_.address);
     // As FDMeshCommandQueue::submit_replay_buffer() with trace_dispatch::issue_trace_commands().
     const uint32_t size_B =
         trace_dispatch::replay_command_size(device_.replay, static_cast<uint32_t>(sub_device_ids_.size()));

@@ -39,15 +39,29 @@ public:
     // Reads an image of CommandList::save() for the device at device_coord in the mesh the list was built for, (0, 0)
     // for a single device. Fails if the image isn't one, or isn't for this format version, architecture or number of
     // DRAM banks.
+    // The command stream can go to another address than the one the list was built at, so that several copies of a
+    // list, each with parameters of its own, are on the device. command_buffer_address is then the start of an
+    // interleaved buffer in DRAM that the caller has reserved, with the size and number of pages of the image's
+    // command_buffer: as Buffer::address(), without the offset of a bank, aligned for DRAM, and of 32 bits, as the
+    // replay command has it. All copies use the same kernel binaries, at the address in the image.
     CommandList(
-        ttsl::Span<const std::byte> image, const DeviceSettings& device, std::vector<uint32_t> device_coord = {0, 0});
+        ttsl::Span<const std::byte> image,
+        const DeviceSettings& device,
+        std::vector<uint32_t> device_coord = {0, 0},
+        std::optional<uint64_t> command_buffer_address = std::nullopt);
 
     // The command queue the list was built for.
     uint8_t cq_id() const { return cq_id_; }
 
-    // Writes the kernel binaries and the command stream into DRAM, where save() found them, directly through memory,
-    // as tt-metal's builder wrote them. Fenced at the end, so that a replay queued after it finds them.
-    void write_to_device(DeviceMemory& memory) const;
+    // Writes the kernel binaries and the command stream into DRAM, directly through memory, as tt-metal's builder wrote
+    // them. Fenced at the end, so that a replay queued after it finds them. The binaries can be left out if another
+    // copy of the list has written them. The parameters get their values of the image, so don't call it after
+    // update_args(): the list would go on with the patched ones.
+    void write_to_device(DeviceMemory& memory, bool with_binaries = true) const;
+
+    // Frees the host's copies of the kernel binaries and the command stream, which only write_to_device() needs: it
+    // fails from then on. The list can still be patched and replayed.
+    void release_host_copies();
 
     // Changes parameters, as CommandList::update_args() does: the windows of the command stream that hold them are
     // rewritten in DRAM by the dispatcher, through cq. Fails, and changes nothing, for an unknown parameter or tensor
@@ -104,6 +118,7 @@ private:
     // the command stream of this device, with the parameters' values when the list was saved
     std::vector<uint32_t> stream_;
     std::vector<std::pair<Buffer, std::vector<uint32_t>>> binaries_;
+    bool has_host_copies_ = true;  // of these two, see release_host_copies()
     // the parameters, by kind and name
     std::map<std::string, Parameter> runtime_parameters_;
     std::map<std::string, Parameter> common_runtime_parameters_;
