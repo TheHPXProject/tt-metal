@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,7 +51,8 @@ public:
 
     // Changes parameters, as CommandList::update_args() does: the windows of the command stream that hold them are
     // rewritten in DRAM by the dispatcher, through cq. Fails, and changes nothing, for an unknown parameter or tensor
-    // words of the wrong number.
+    // words of the wrong number. If cq fails, the list may have the new values already, but not the device: use neither
+    // cq nor the list after that.
     void update_args(CommandQueue& cq, const ArgPatch& patch);
 
     // Replays the list through cq, as CommandList::replay() does, and moves workers past it.
@@ -70,10 +72,29 @@ private:
     // Writes words to buffer from its start, padded with zeros to whole pages.
     void write_buffer(DeviceMemory& memory, const Buffer& buffer, const std::vector<uint32_t>& words) const;
 
-    // A place the parameter's value goes, in the command stream.
-    struct Target {
-        uint32_t offset = 0;
+    // A window of the command stream that holds parameters: a patch rewrites it as a whole, at its place in DRAM.
+    struct Window {
+        uint32_t noc_xy = 0;
+        uint64_t address = 0;
+        std::vector<uint32_t> words;  // its current contents
+    };
+
+    // A part of a parameter's value and its place: num_words words from first_word on go to a window from word on.
+    struct Part {
+        uint32_t window = 0;  // in windows_
+        uint32_t word = 0;
+        uint32_t first_word = 0;
         uint32_t num_words = 0;
+    };
+
+    // A parameter: the number of words of its value, and the parts of all places it goes to, in this device's stream.
+    // Without a number, and without parts, if it goes to none. The places of a tensor parameter can take values of
+    // different sizes, if programs with other accessors share it: such a list can be replayed, but no value fits all
+    // places, so update_args() refuses the parameter.
+    struct Parameter {
+        std::optional<uint32_t> num_words;
+        bool sizes_differ = false;
+        std::vector<Part> parts;
     };
 
     DeviceSettings device_;
@@ -83,12 +104,16 @@ private:
     // the command stream of this device, with the parameters' values when the list was saved
     std::vector<uint32_t> stream_;
     std::vector<std::pair<Buffer, std::vector<uint32_t>>> binaries_;
-    // the parameters, by kind, with their places in this device's stream
-    std::map<std::string, std::vector<Target>> runtime_targets_;
-    std::map<std::string, std::vector<Target>> common_runtime_targets_;
-    std::map<std::string, std::vector<Target>> tensor_targets_;
-    // the current contents of the windows that hold parameters, as CommandListParameterRegistry::windows
-    command_list_patch::StreamWindows windows_;
+    // the parameters, by kind and name
+    std::map<std::string, Parameter> runtime_parameters_;
+    std::map<std::string, Parameter> common_runtime_parameters_;
+    std::map<std::string, Parameter> tensor_parameters_;
+    // the windows that hold parameters, in the order of the stream
+    std::vector<Window> windows_;
+    // Of update_args(), kept so that a patch needs no memory: it is called for nearly every replay.
+    std::vector<std::pair<const Parameter*, const uint32_t*>> changes_;
+    std::vector<uint32_t> changed_windows_;
+    std::vector<command_list_patch::PatchWrite> writes_;
     // the workers of the list, by sub-device, and the sub-devices in the order the replay names them
     std::unordered_map<SubDeviceId, TraceWorkerDescriptor> worker_descriptors_;
     std::vector<SubDeviceId> sub_device_ids_;

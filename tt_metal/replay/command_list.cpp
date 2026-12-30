@@ -115,13 +115,22 @@ CommandList::CommandList(
 
     // The parameters with their places in this stream, and the windows that hold them, as capture_patch_windows()
     // takes them from the stream in tt-metal's builder.
+    command_list_patch::StreamWindows captured;
+    struct Place {
+        Parameter* parameter = nullptr;
+        uint32_t offset = 0;  // in the stream
+        uint32_t num_words = 0;
+    };
+    std::vector<Place> places;
     if (list.args() != nullptr) {
         for (const auto* arg : *list.args()) {
             TT_FATAL(arg->name() != nullptr, "Command-list parameter without a name");
-            auto& by_name = arg->kind() == fb::CommandListArgKind::Runtime         ? runtime_targets_
-                            : arg->kind() == fb::CommandListArgKind::CommonRuntime ? common_runtime_targets_
-                                                                                   : tensor_targets_;
-            auto& targets = by_name[arg->name()->str()];
+            const bool tensor =
+                arg->kind() != fb::CommandListArgKind::Runtime && arg->kind() != fb::CommandListArgKind::CommonRuntime;
+            auto& by_name = tensor                                                 ? tensor_parameters_
+                            : arg->kind() == fb::CommandListArgKind::CommonRuntime ? common_runtime_parameters_
+                                                                                   : runtime_parameters_;
+            Parameter& parameter = by_name[arg->name()->str()];
             if (arg->targets() == nullptr) {
                 continue;
             }
@@ -129,16 +138,46 @@ CommandList::CommandList(
                 if (target->stream() != *stream_index) {
                     continue;
                 }
+                const uint32_t num_words = tensor ? target->num_words() : 1;
                 TT_FATAL(
                     target->offset() % sizeof(uint32_t) == 0 &&
-                        target->offset() + uint64_t{target->num_words()} * sizeof(uint32_t) <=
+                        target->offset() + uint64_t{num_words} * sizeof(uint32_t) <=
                             uint64_t{command_buffer_.page_size} * command_buffer_.num_pages,
                     "Command-list parameter '{}' outside its command buffer",
                     arg->name()->str());
-                targets.push_back({.offset = target->offset(), .num_words = target->num_words()});
+                parameter.sizes_differ |= parameter.num_words.value_or(num_words) != num_words;
+                parameter.num_words = num_words;
+                places.push_back({.parameter = &parameter, .offset = target->offset(), .num_words = num_words});
                 command_list_patch::capture_target_windows(
-                    windows_, window_size_, stream_, target->offset(), target->num_words());
+                    captured, window_size_, stream_, target->offset(), num_words);
             }
+        }
+    }
+
+    // Everything about a patch but the values is known now, so that update_args() only has to put them in place.
+    std::vector<uint32_t> offsets;
+    offsets.reserve(captured.size());
+    for (const auto& [offset, words] : captured) {
+        offsets.push_back(offset);
+    }
+    std::sort(offsets.begin(), offsets.end());
+    for (uint32_t offset : offsets) {
+        const auto [bank, address] = location_of(command_buffer_, offset);
+        windows_.push_back({.noc_xy = bank->noc_xy, .address = address, .words = std::move(captured[offset])});
+    }
+    const uint32_t window_words = window_size_ / sizeof(uint32_t);
+    for (const Place& place : places) {
+        for (uint32_t first = 0; first < place.num_words;) {
+            const uint32_t offset = place.offset + first * sizeof(uint32_t);
+            const uint32_t word = offset % window_size_ / sizeof(uint32_t);
+            const auto window = std::lower_bound(offsets.begin(), offsets.end(), offset - offset % window_size_);
+            const uint32_t count = std::min(window_words - word, place.num_words - first);
+            place.parameter->parts.push_back(
+                {.window = static_cast<uint32_t>(window - offsets.begin()),
+                 .word = word,
+                 .first_word = first,
+                 .num_words = count});
+            first += count;
         }
     }
 
@@ -197,54 +236,49 @@ void CommandList::write_to_device(DeviceMemory& memory) const {
 void CommandList::update_args(CommandQueue& cq, const ArgPatch& patch) {
     TT_FATAL(cq.settings().cq_id == cq_id_, "Command list built for CQ {}, patched on CQ {}", cq_id_, cq.settings().cq_id);
 
-    // Words are applied to copies of their windows, so that a rejected patch leaves the list unchanged.
-    command_list_patch::StagedWindows staged_windows;
-    auto stage = [&](const Target& target, ttsl::Span<const uint32_t> words) {
-        command_list_patch::stage_patch_words(
-            staged_windows,
-            window_size_,
-            /*stream=*/0,
-            target.offset,
-            words,
-            [&](size_t /*stream*/, uint32_t window_offset) -> const std::vector<uint32_t>& {
-                return windows_.at(window_offset);
-            });
+    // Everything is checked first, so that a rejected patch leaves the list unchanged.
+    const auto find = [](const auto& parameters, const std::string& name, const char* kind) -> const Parameter& {
+        const auto it = parameters.find(name);
+        TT_FATAL(it != parameters.end(), "Unknown command-list {} parameter '{}'", kind, name);
+        return it->second;
     };
-    auto stage_scalars = [&](const auto& values, const auto& targets_by_name, const char* kind) {
-        for (const auto& [name, value] : values) {
-            const auto it = targets_by_name.find(name);
-            TT_FATAL(it != targets_by_name.end(), "Unknown command-list {} parameter '{}'", kind, name);
-            for (const auto& target : it->second) {
-                stage(target, ttsl::Span<const uint32_t>(&value, 1));
-            }
-        }
-    };
-    stage_scalars(patch.runtime_args, runtime_targets_, "runtime");
-    stage_scalars(patch.common_runtime_args, common_runtime_targets_, "common-runtime");
-    for (const auto& [name, words] : patch.tensor_args) {
-        const auto it = tensor_targets_.find(name);
-        TT_FATAL(it != tensor_targets_.end(), "Unknown command-list tensor parameter '{}'", name);
-        for (const auto& target : it->second) {
-            TT_FATAL(words.size() == target.num_words, "Command-list tensor parameter '{}' changed size", name);
-            stage(target, words);
-        }
+    changes_.clear();
+    for (const auto& [name, value] : patch.runtime_args) {
+        changes_.emplace_back(&find(runtime_parameters_, name, "runtime"), &value);
     }
-    if (staged_windows.empty()) {
-        return;
+    for (const auto& [name, value] : patch.common_runtime_args) {
+        changes_.emplace_back(&find(common_runtime_parameters_, name, "common-runtime"), &value);
+    }
+    for (const auto& [name, words] : patch.tensor_args) {
+        const Parameter& parameter = find(tensor_parameters_, name, "tensor");
+        TT_FATAL(
+            !parameter.sizes_differ && words.size() == parameter.num_words.value_or(words.size()),
+            "Command-list tensor parameter '{}' changed size",
+            name);
+        changes_.emplace_back(&parameter, words.data());
     }
 
+    changed_windows_.clear();
+    for (const auto& [parameter, words] : changes_) {
+        for (const Part& part : parameter->parts) {
+            std::copy_n(words + part.first_word, part.num_words, windows_[part.window].words.begin() + part.word);
+            changed_windows_.push_back(part.window);
+        }
+    }
+    if (changed_windows_.empty()) {
+        return;
+    }
+    // Each window once, in the order of the stream
+    std::sort(changed_windows_.begin(), changed_windows_.end());
+    changed_windows_.erase(std::unique(changed_windows_.begin(), changed_windows_.end()), changed_windows_.end());
+
     // The windows to the DRAM banks their bytes are in, as FDMeshCommandQueue::enqueue_command_list_patch() does.
-    std::vector<command_list_patch::PatchWrite> writes;
-    writes.reserve(staged_windows.size());
-    for (const auto& [key, words] : staged_windows) {
-        const auto [bank, address] = location_of(command_buffer_, key.second);
-        writes.push_back({.noc_xy = bank->noc_xy, .address = address, .words = words});
+    writes_.clear();
+    for (uint32_t index : changed_windows_) {
+        const Window& window = windows_[index];
+        writes_.push_back({.noc_xy = window.noc_xy, .address = window.address, .words = window.words});
     }
-    command_list_patch::write_patch_commands(
-        cq, device_.replay.alignments, device_.max_prefetch_command_size, writes);
-    for (auto& [key, words] : staged_windows) {
-        windows_[key.second] = std::move(words);
-    }
+    command_list_patch::write_patch_commands(cq, device_.replay.alignments, device_.max_prefetch_command_size, writes_);
 }
 
 void CommandList::replay(CommandQueue& cq, WorkerState& workers) const {
