@@ -23,16 +23,35 @@ constexpr size_t kWords = 17 + 3 * kSubDevices;
 static_assert(kWords * sizeof(uint32_t) <= Journal::place_size_B);
 using Words = std::array<uint32_t, kWords>;
 
+// For checksum(), which takes the four bytes of a word at once: table n has the checksum of each byte with n zero bytes
+// behind it.
+constexpr auto kChecksumTables = [] {
+    std::array<std::array<uint32_t, 256>, 4> tables{};
+    for (uint32_t byte = 0; byte < 256; ++byte) {
+        uint32_t crc = byte;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1u) != 0 ? 0xedb88320u : 0u);
+        }
+        tables[0][byte] = crc;
+    }
+    for (size_t n = 1; n < tables.size(); ++n) {
+        for (size_t byte = 0; byte < 256; ++byte) {
+            const uint32_t crc = tables[n - 1][byte];
+            tables[n][byte] = (crc >> 8) ^ tables[0][crc & 0xffu];
+        }
+    }
+    return tables;
+}();
+
 // CRC-32 (as zlib's) of the words before the last. Not a sum: words that are partly old and partly new must not pass.
+// With tables, as it is computed for each command: bit by bit it takes a good part of the time to write one. The values
+// must not change: a record can be read by a program built from another version.
 uint32_t checksum(const Words& words) {
     uint32_t crc = ~0u;
     for (size_t i = 0; i + 1 < words.size(); ++i) {
-        for (uint32_t byte = 0; byte < 4; ++byte) {
-            crc ^= (words[i] >> (8 * byte)) & 0xffu;
-            for (int bit = 0; bit < 8; ++bit) {
-                crc = (crc >> 1) ^ ((crc & 1u) != 0 ? 0xedb88320u : 0u);
-            }
-        }
+        crc ^= words[i];
+        crc = kChecksumTables[3][crc & 0xffu] ^ kChecksumTables[2][(crc >> 8) & 0xffu] ^
+              kChecksumTables[1][(crc >> 16) & 0xffu] ^ kChecksumTables[0][crc >> 24];
     }
     return ~crc;
 }

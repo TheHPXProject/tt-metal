@@ -475,6 +475,33 @@ void given_back_to_the_host() {
     expect(!accepted(back), "without a note");
 }
 
+// A record can be read by a program built from another version of the library: hold_card on the host, or the next
+// replayer. So the checksums of these two must never change; they are from the first version, which computed them bit
+// by bit.
+void checksums_stay_the_same() {
+    const auto handover = make_handover();
+    Device device(1);
+    replay::Journal journal(device, handover.cq, owner);
+    const auto check = [&](const std::string& what, const replay::JournalRecord& record, uint32_t expected) {
+        journal.write(record);
+        const uint64_t place = handover.cq.journal_addr + (record.number % 2) * replay::Journal::place_size_B;
+        const uint32_t checksum = device.at(kDramX, place + 4 * (kRecordWords - 1));
+        expect(checksum == expected, "the checksum of " + what + " is " + std::to_string(checksum));
+    };
+
+    check("the first record of a handover", {.state = handover.cq_state}, 0xc2e5c948u);
+
+    replay::JournalRecord record{.number = 0xfedcba97u, .state = handover.cq_state, .last_marker = 0x89abcdefu};
+    record.state.issue_fifo_wr_toggle = true;
+    record.state.fetch_queue.phase = 1;
+    for (uint32_t i = 0; i < record.workers.expected_num_workers_completed.size(); ++i) {
+        record.workers.expected_num_workers_completed[i] = 0x10203040u * (i + 1);
+        record.workers.launch_message_buffer_state[i].set_mcast_wptr(i % 8);
+        record.workers.launch_message_buffer_state[i].set_unicast_wptr(7 - i % 8);
+    }
+    check("a record with other values", record, 0x3708f1d2u);
+}
+
 }  // namespace
 
 int main() {
@@ -554,6 +581,8 @@ int main() {
             Run::published.load(),
             Run::not_published.load());
         expect(Run::published != 0 && Run::not_published != 0, "one of the two cases never came");
+
+        checksums_stay_the_same();
 
         // What may not be taken over
         refused("another host, or another boot", "no record", [](Run&) {});
