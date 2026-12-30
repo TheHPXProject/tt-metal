@@ -1349,7 +1349,13 @@ void CommandListBuilderImpl::add(
             const auto& config = binary_buffer->device_local_config();
             for (const auto& [device_range, binaries] : workload.impl().kernel_binaries()) {
                 const auto& words = binaries.get();
-                if (!words.empty()) {
+                // A workload that is added again has its binaries in the same buffer: one copy is enough
+                const bool known = std::any_of(
+                    binaries_copy.begin(), binaries_copy.end(), [&, &range = device_range](const auto& copy) {
+                        return copy.address == binary_buffer->address() && copy.device_range == range &&
+                               copy.words == words;
+                    });
+                if (!words.empty() && !known) {
                     binaries_copy.push_back(
                         {.device_range = device_range,
                          .address = binary_buffer->address(),

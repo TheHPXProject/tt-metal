@@ -22,6 +22,8 @@ class CommandSink;
 // How CommandList::update_args() changes a command list in DRAM, from plain values only, so that a replayer without
 // tt-metal's host runtime runs the same code (see CommandList::save()). DRAM is written in aligned windows; a patch
 // rewrites every window that holds a changed word, with the window's other words as they are.
+// The replayer finds a parameter's places in the windows once, when it loads a list, and doesn't stage its words here:
+// the windows it takes from a stream, and the commands that write them, are the same.
 namespace tt::tt_metal::command_list_patch {
 
 // The current contents of the windows of one command stream that hold parameters, by byte offset in the stream.
