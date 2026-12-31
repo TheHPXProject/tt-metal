@@ -14,7 +14,8 @@
 //
 // With --program-times the dispatcher notes when programs start and end (tt_metal/distributed/program_times.hpp). It
 // never waits for that. Its last 32768 commands are written to DIR/program-times.txt before the device is closed, in
-// cycles of the device's clock. If the device is left open, nobody reads them.
+// cycles of the device's clock. If the device is left open, nobody reads them. The handovers say where the records are,
+// so that a replayer can read them while programs run (tt_metal/replay/program_times.hpp).
 //
 // While a replayer may use the queue, and as long as it wasn't given back, nothing here closes the device: tt-metal
 // would write into the queue from the wrong place, which can hang the card. Nor does the end of the parent. Then the
