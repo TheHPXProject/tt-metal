@@ -180,6 +180,8 @@ static bool rt_profiler_enabled = false;
 // realtime_profiler_core_noc_xy, so a publish reads no L1 for it. The host writes the address before the core.
 static uint32_t rt_profiler_noc_xy = 0;
 static uint64_t rt_profiler_remote_wr_idx_noc_addr = 0;
+// REALTIME_PROFILER_NEVER_WAIT, read together with the address
+static bool rt_profiler_never_wait = false;
 
 static uint32_t num_pages_acquired = 0;
 // Counts go signals handed over by dispatch_d, regardless of their transport.
@@ -422,7 +424,8 @@ bool realtime_profiler_record_ring_full(uint32_t next_wr_idx) {
 }
 
 // Publish the open record slot to the RT-profiler BRISC and open the next one (record ring protocol in
-// realtime_profiler_msgs.h). Lossless: while every other slot is still unread, wait rather than reuse one.
+// realtime_profiler_msgs.h). Lossless: while every other slot is still unread, wait rather than reuse one. With
+// REALTIME_PROFILER_NEVER_WAIT the open slot is used again instead, and its record is lost.
 // A slot's stale end time is fixed up by the BRISC (see realtime_profiler_read_and_enqueue), not here.
 FORCE_INLINE
 void publish_realtime_profiler_record(volatile tt_l1_ptr realtime_profiler_msg_t* msg) {
@@ -430,7 +433,18 @@ void publish_realtime_profiler_record(volatile tt_l1_ptr realtime_profiler_msg_t
     // The next slot was last used by record (next_wr_idx - SLOTS); it is free once the BRISC has read that.
     // Only re-read record_rd_idx when the cached copy says the ring is full. A stale read only overstates the
     // fill level, so the unfenced first read is safe.
-    if (realtime_profiler_record_ring_full(next_wr_idx)) {
+    if (rt_profiler_never_wait) {
+        if (realtime_profiler_record_ring_full(next_wr_idx)) {
+            invalidate_l1_cache();
+            rt_record_rd_idx = msg->record_rd_idx;
+            if (realtime_profiler_record_ring_full(next_wr_idx)) {
+                msg->record_full_wait_count = msg->record_full_wait_count + 1;
+                return;
+            }
+        }
+        msg->records[rt_record_wr_idx & (REALTIME_PROFILER_RECORD_SLOTS - 1)].kernel_end.header =
+            msg->record_full_wait_count;
+    } else if (realtime_profiler_record_ring_full(next_wr_idx)) {
         rt_record_rd_idx = msg->record_rd_idx;
         if (realtime_profiler_record_ring_full(next_wr_idx)) {
             msg->record_full_wait_count = msg->record_full_wait_count + 1;
@@ -875,9 +889,16 @@ void kernel_main() {
         const uint32_t rt_noc_xy = rt_profiler_msg->realtime_profiler_core_noc_xy;
         rt_profiler_enabled = (rt_noc_xy != 0);
         if (rt_noc_xy != rt_profiler_noc_xy) {
-            rt_profiler_noc_xy = rt_noc_xy;
-            rt_profiler_remote_wr_idx_noc_addr =
-                get_noc_addr_helper(rt_noc_xy, rt_profiler_msg->realtime_profiler_remote_wr_idx_addr);
+            const uint32_t remote_wr_idx_addr = rt_profiler_msg->realtime_profiler_remote_wr_idx_addr;
+            if (rt_noc_xy != 0 && remote_wr_idx_addr == 0) {
+                // No reader, see realtime_profiler_never_wait(). Looked at again with the next command
+                rt_profiler_enabled = false;
+            } else {
+                rt_profiler_noc_xy = rt_noc_xy;
+                rt_profiler_never_wait = realtime_profiler_never_wait(remote_wr_idx_addr);
+                rt_profiler_remote_wr_idx_noc_addr =
+                    get_noc_addr_helper(rt_noc_xy, remote_wr_idx_addr & ~REALTIME_PROFILER_NEVER_WAIT);
+            }
         }
         uint32_t popped_pid = 0;
         if (rt_profiler_enabled) {
@@ -903,6 +924,9 @@ void kernel_main() {
             write_buffer_id(
                 rt_profiler_msg,
                 is_profiled_cmd ? popped_pid : static_cast<uint32_t>(REALTIME_PROFILER_UNPROFILED_PROGRAM_HOST_ID));
+            if (rt_profiler_never_wait) {
+                open_record(rt_profiler_msg)->kernel_start.header = cmd->base.cmd_id;
+            }
         }
         switch (cmd->base.cmd_id) {
             case CQ_DISPATCH_CMD_SEND_GO_SIGNAL:
