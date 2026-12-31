@@ -127,8 +127,13 @@ void save_handover(const Handover& handover, std::ostream& out) {
         fbb.CreateVector(per_sub_device([&](size_t i) { return launch[i].get_mcast_wptr(); })),
         fbb.CreateVector(per_sub_device([&](size_t i) { return launch[i].get_unicast_wptr(); })));
 
+    const auto& times = handover.program_times;
+    const auto program_times =
+        times.address == 0 ? 0 : fb::CreateProgramTimesPlace(fbb, times.noc_x, times.noc_y, times.address);
+
     fb::FinishHandoverBuffer(
-        fbb, fb::CreateHandover(fbb, kFormatVersion, device_settings, cq_settings, cq_state, worker_state));
+        fbb,
+        fb::CreateHandover(fbb, kFormatVersion, device_settings, cq_settings, cq_state, worker_state, program_times));
     out.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), static_cast<std::streamsize>(fbb.GetSize()));
     TT_FATAL(out.good(), "save_handover() could not write the handover");
 }
@@ -211,6 +216,10 @@ Handover load_handover(ttsl::Span<const std::byte> file) {
         handover.workers.launch_message_buffer_state[i].set_mcast_wptr(mcast[i]);
         handover.workers.launch_message_buffer_state[i].set_unicast_wptr(unicast[i]);
     }
+
+    if (const auto* times = in.program_times(); times != nullptr) {
+        handover.program_times = {.noc_x = times->noc_x(), .noc_y = times->noc_y(), .address = times->address()};
+    }
     return handover;
 }
 
@@ -227,6 +236,7 @@ bool same_device(const Handover& a, const Handover& b) {
         Handover same = handover;
         same.cq_state = a.cq_state;
         same.workers = a.workers;
+        same.program_times = a.program_times;
         std::ostringstream out;
         save_handover(same, out);
         return out.str();

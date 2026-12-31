@@ -15,6 +15,7 @@
 #include "command_queue.hpp"
 #include "device_memory.hpp"
 #include "device_settings.hpp"
+#include "program_times.hpp"
 
 namespace tt::tt_metal::replay {
 
@@ -26,6 +27,7 @@ struct Handover {
     CommandQueueSettings cq;
     CommandQueueState cq_state;
     WorkerState workers;
+    ProgramTimesPlace program_times;  // only to read; without an address if there are none
 };
 
 // Writes handover as a flatbuffer (replay_handover.fbs, identifier "TTRH").
@@ -35,7 +37,8 @@ void save_handover(const Handover& handover, std::ostream& out);
 Handover load_handover(ttsl::Span<const std::byte> file);
 Handover read_handover(const std::string& path);
 
-// Whether both are of the same device, queue and session. Where the queue and the workers are may differ.
+// Whether both are of the same device, queue and session. Where the queue and the workers are may differ, and whether
+// they say where the times of programs are: a replayer of an older version doesn't hand that on.
 bool same_device(const Handover& a, const Handover& b);
 
 // Where the queue is in the memory of its DRAM bank: [first, second)

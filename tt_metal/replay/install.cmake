@@ -23,6 +23,7 @@ set(_replay_installed_headers
     tt_metal/replay/device_settings.hpp
     tt_metal/replay/handover.hpp
     tt_metal/replay/journal.hpp
+    tt_metal/replay/program_times.hpp
     # what they include
     tt_metal/api/tt-metalium/mesh/sub_device_types.hpp
     tt_metal/api/tt-metalium/vocabulary/hal_types.hpp

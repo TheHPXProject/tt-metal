@@ -54,6 +54,7 @@ target_sources(
         command_list.cpp
         handover.cpp
         journal.cpp
+        program_times.cpp
 )
 
 # The handover as a file (save_handover(), load_handover())
@@ -88,6 +89,7 @@ target_include_directories(
         ${TT_METAL_ROOT}/tt_metal/api
         ${TT_METAL_ROOT}/tt_metal/impl
         ${TT_METAL_ROOT}/tt_metal/impl/dispatch
+        ${TT_METAL_ROOT}/tt_metal/hw/inc
         # hostdevcommon and the types of UMD the dispatch headers use (arch, coordinates, atomics), only their
         # headers: TT::Metalium::HostDevCommon would link UMD's library, and with it hwloc
         ${TT_METAL_ROOT}/tt_metal/hostdevcommon/api

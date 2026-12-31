@@ -7,6 +7,9 @@
 // them when the queue is idle. So nothing has to read along while programs run, and nobody waits for anybody:
 // dispatch_s has REALTIME_PROFILER_NEVER_WAIT, and here the oldest records are overwritten.
 //
+// It also keeps writing the time next to them, for a reader that has another clock. Reading the clock's registers over
+// the NOC instead would latch their upper half while this core or another reader is between its two reads.
+//
 // Ends when dispatch_s does. Defines of the host: DISPATCH_CORE_NOC_X, DISPATCH_CORE_NOC_Y, REALTIME_PROFILER_MSG_ADDR
 // (the same address on both cores), PROGRAM_TIMES_ADDR.
 
@@ -19,6 +22,16 @@
 #include "tt_metal/impl/dispatch/kernels/program_times_ring.hpp"
 
 static_assert(offsetof(realtime_profiler_msg_t, records) % 16 == 0, "records are read over the NOC into aligned L1");
+
+// The same clock as dispatch_s's records are taken from, on another core
+FORCE_INLINE
+void write_clock(volatile tt_l1_ptr ProgramTimesRing* ring) {
+    const uint64_t now = get_timestamp();
+    const uint32_t hi = static_cast<uint32_t>(now >> 32);
+    ring->clock_hi = hi;
+    ring->clock_lo = static_cast<uint32_t>(now);
+    ring->clock_hi_again = hi;
+}
 
 void kernel_main() {
     // dispatch_s writes its index into this core's copy of the message, which the host has zeroed
@@ -35,6 +48,7 @@ void kernel_main() {
     uint32_t written = 0;  // of the ring here
     ring->running = 1;
     while (true) {
+        write_clock(ring);
         invalidate_l1_cache();
         const uint32_t published = msg->record_wr_idx;
         const uint32_t wr_idx = published & REALTIME_PROFILER_RECORD_WR_IDX_MASK;

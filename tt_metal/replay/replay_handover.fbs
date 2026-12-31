@@ -82,12 +82,21 @@ table WorkerState {
     launch_message_unicast_wptr:[uint];
 }
 
+// Where the dispatcher's records of when programs ran are (program_times.hpp)
+table ProgramTimesPlace {
+    noc_x:uint;
+    noc_y:uint;
+    address:uint;
+}
+
 table Handover {
     format_version:uint;
     device:DeviceSettings;
     cq:CommandQueueSettings;
     cq_state:CommandQueueState;
     workers:WorkerState;
+    // none if the device doesn't note them, and in files of older versions
+    program_times:ProgramTimesPlace;
 }
 
 root_type Handover;

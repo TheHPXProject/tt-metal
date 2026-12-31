@@ -90,7 +90,7 @@ Places places_of(distributed::MeshDevice& mesh_device) {
 
 }  // namespace
 
-void start_program_times(distributed::MeshDevice& mesh_device) {
+replay::ProgramTimesPlace start_program_times(distributed::MeshDevice& mesh_device) {
     const Places places = places_of(mesh_device);
     const auto& hal = places.context.hal();
 
@@ -170,6 +170,11 @@ void start_program_times(distributed::MeshDevice& mesh_device) {
         places.write(places.dispatcher, core_field, {&off, 1});
         TT_THROW("The dispatcher didn't keep where its records go: its kernels were still starting");
     }
+    return {
+        .noc_x = static_cast<uint32_t>(collector.x),
+        .noc_y = static_cast<uint32_t>(collector.y),
+        .address = places.ring,
+    };
 }
 
 ProgramTimes read_program_times(distributed::MeshDevice& mesh_device) {

@@ -50,13 +50,19 @@ inline void say(const std::string& text) { std::fprintf(stderr, "HOLDER: %s\n", 
 
 class Card final : public HeldDevice {
 public:
-    Card(MeshDevice& device, fs::path dir) : device_(device), memory_(device), dir_(std::move(dir)) {}
+    // program_times: the dispatcher notes when programs run, from the first handover on
+    Card(MeshDevice& device, fs::path dir, bool program_times) :
+        device_(device), memory_(device), dir_(std::move(dir)), program_times_wanted_(program_times) {}
 
     replay::DeviceMemory& memory() { return memory_; }
 
     HandedOver hand_over() override {
         handover_ = replay::hand_over(device_, 0);
         replay::check_banks(handover_);
+        if (std::exchange(program_times_wanted_, false)) {
+            start_program_times();
+        }
+        handover_.program_times = program_times_;
         if (!fresh()) {
             throw std::runtime_error("there are notes right after the handover");
         }
@@ -95,20 +101,8 @@ public:
         say("taken back");
     }
 
-    // After the first handover, which waits for the dispatcher, and before anybody knows of it. A card without the
-    // times is as good for the replayers
-    void start_program_times() {
-        try {
-            tt::tt_metal::start_program_times(device_);
-            program_times_ = true;
-            say("the dispatcher notes when programs run");
-        } catch (const std::exception& e) {
-            say(std::string("no times of the programs: ") + e.what());
-        }
-    }
-
     void close() override {
-        if (program_times_) {
+        if (program_times_.address != 0) {
             // The queue is the runtime's again, so nothing runs. Without them the device is closed all the same
             try {
                 save_program_times();
@@ -121,6 +115,17 @@ public:
     }
 
 private:
+    // hand_over() has waited for the dispatcher, and nobody knows of the queue yet. A card without the times is as good
+    // for the replayers
+    void start_program_times() {
+        try {
+            program_times_ = tt::tt_metal::start_program_times(device_);
+            say("the dispatcher notes when programs run");
+        } catch (const std::exception& e) {
+            say(std::string("no times of the programs: ") + e.what());
+        }
+    }
+
     // One line for each command of the dispatcher, the names of the columns in the first one
     void save_program_times() {
         const tt::tt_metal::ProgramTimes times = tt::tt_metal::read_program_times(device_);
@@ -141,7 +146,8 @@ private:
     MeshDevice& device_;
     ClusterMemory memory_;
     fs::path dir_;
-    bool program_times_ = false;
+    bool program_times_wanted_;
+    replay::ProgramTimesPlace program_times_;  // without an address if they aren't noted
     replay::Handover handover_;
     int count_ = 0;
 };
@@ -318,12 +324,9 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
             }) != 0) {
             throw std::runtime_error("can't register an exit handler");
         }
-        auto& card = *new Card(*device, dir);  // stays, as the device
+        auto& card = *new Card(*device, dir, program_times);  // stays, as the device
         HandedOver first = card.hand_over();
         known = true;
-        if (program_times) {
-            card.start_program_times();
-        }
         const std::string ready = "0 ready 1 " + first.session;
         Holder holder(card, std::move(first));
         auto idle = make_idle(card.memory(), dir);

@@ -53,6 +53,9 @@ public:
     // The command queue the list was built for.
     uint8_t cq_id() const { return cq_id_; }
 
+    // The programs that a replay starts, each with a go signal of its own.
+    uint32_t num_programs() const;
+
     // Writes the kernel binaries and the command stream into DRAM, directly through memory, as tt-metal's builder wrote
     // them. Fenced at the end, so that a replay queued after it finds them. The binaries can be left out if another
     // copy of the list has written them. The parameters get their values of the image, so don't call it after

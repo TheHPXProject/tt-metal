@@ -245,6 +245,15 @@ void CommandList::write_to_device(DeviceMemory& memory, bool with_binaries) cons
     memory.fence();
 }
 
+uint32_t CommandList::num_programs() const {
+    uint32_t programs = 0;
+    for (const auto& [id, workers] : worker_descriptors_) {
+        programs += workers.num_traced_programs_needing_go_signal_multicast +
+                    workers.num_traced_programs_needing_go_signal_unicast;
+    }
+    return programs;
+}
+
 void CommandList::release_host_copies() {
     has_host_copies_ = false;
     // clear() and an assignment of {} would keep the memory
