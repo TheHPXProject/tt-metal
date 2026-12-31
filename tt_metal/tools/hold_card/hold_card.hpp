@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -30,6 +31,7 @@
 
 #include <tt-metalium/mesh/mesh_device.hpp>
 
+#include "tt_metal/distributed/program_times.hpp"
 #include "tt_metal/distributed/replay_handover.hpp"
 #include "tt_metal/replay/handover.hpp"
 #include "tt_metal/replay/journal.hpp"
@@ -93,15 +95,53 @@ public:
         say("taken back");
     }
 
+    // After the first handover, which waits for the dispatcher, and before anybody knows of it. A card without the
+    // times is as good for the replayers
+    void start_program_times() {
+        try {
+            tt::tt_metal::start_program_times(device_);
+            program_times_ = true;
+            say("the dispatcher notes when programs run");
+        } catch (const std::exception& e) {
+            say(std::string("no times of the programs: ") + e.what());
+        }
+    }
+
     void close() override {
+        if (program_times_) {
+            // The queue is the runtime's again, so nothing runs. Without them the device is closed all the same
+            try {
+                save_program_times();
+            } catch (const std::exception& e) {
+                say(std::string("no times of the programs: ") + e.what());
+            }
+        }
         device_.close();
         say("closed");
     }
 
 private:
+    // One line for each command of the dispatcher, the names of the columns in the first one
+    void save_program_times() {
+        const tt::tt_metal::ProgramTimes times = tt::tt_metal::read_program_times(device_);
+        const fs::path path = dir_ / "program-times.txt";
+        std::ofstream file(path, std::ios::trunc);
+        file << "start end program command dropped\n";
+        for (const auto& c : times.commands) {
+            file << c.start << ' ' << c.end << ' ' << c.program_id << ' ' << c.command << ' ' << c.dropped << '\n';
+        }
+        file.close();
+        if (!file) {
+            throw std::runtime_error("can't write " + path.string());
+        }
+        say("the times of the last " + std::to_string(times.commands.size()) + " of " + std::to_string(times.recorded) +
+            " commands are in " + path.string() + ", " + std::to_string(times.dropped) + " were dropped");
+    }
+
     MeshDevice& device_;
     ClusterMemory memory_;
     fs::path dir_;
+    bool program_times_ = false;
     replay::Handover handover_;
     int count_ = 0;
 };
@@ -239,8 +279,9 @@ inline std::shared_ptr<MeshDevice> open_device() {
 // All of the program. make_idle(memory, dir) gives hold()'s idle: a simulator has to serve its device there.
 template <typename MakeIdle>
 int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
-    if (argc != 2 || argv[1][0] == '-') {
-        std::fputs("usage: hold_card DIR\n", stderr);
+    const bool program_times = argc == 3 && std::string_view(argv[1]) == "--program-times";
+    if ((argc != 2 && !program_times) || argv[argc - 1][0] == '-') {
+        std::fputs("usage: hold_card [--program-times] DIR\n", stderr);
         return 1;
     }
     // Before anything of tt-metal can write there. The copy isn't passed on to programs it starts (compilers). With a
@@ -260,8 +301,8 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
     bool known = false;  // whether the chip has finished what opening it has queued
     try {
         check_environment(simulator);
-        fs::create_directories(argv[1]);
-        const fs::path dir = fs::canonical(argv[1]);
+        fs::create_directories(argv[argc - 1]);
+        const fs::path dir = fs::canonical(argv[argc - 1]);
         if (!fs::is_empty(dir)) {
             throw std::runtime_error(dir.string() + " isn't empty: each start needs a directory of its own");
         }
@@ -280,6 +321,9 @@ int run(int argc, char** argv, bool simulator, MakeIdle&& make_idle) {
         auto& card = *new Card(*device, dir);  // stays, as the device
         HandedOver first = card.hand_over();
         known = true;
+        if (program_times) {
+            card.start_program_times();
+        }
         const std::string ready = "0 ready 1 " + first.session;
         Holder holder(card, std::move(first));
         auto idle = make_idle(card.memory(), dir);

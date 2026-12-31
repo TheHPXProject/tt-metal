@@ -29,6 +29,13 @@ constexpr uint16_t REALTIME_PROFILER_UNPROFILED_PROGRAM_HOST_ID = 0;
 // Program ID FIFO size
 constexpr uint32_t PROGRAM_ID_FIFO_SIZE = 32;
 
+// Whether the dispatchers must not wait for a reader. Without an address there is none: the dispatch kernels clear the
+// core and the address when they start. One that starts late can clear only the address that the host has just written.
+FORCE_INLINE
+bool realtime_profiler_never_wait(uint32_t remote_wr_idx_addr) {
+    return remote_wr_idx_addr == 0 || (remote_wr_idx_addr & REALTIME_PROFILER_NEVER_WAIT) != 0;
+}
+
 #ifndef ARCH_QUASAR
 // Append a program ID to the circular buffer embedded in realtime_profiler_msg_t.
 // Returns true if successful, false if the buffer is full.

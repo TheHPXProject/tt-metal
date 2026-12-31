@@ -34,6 +34,11 @@ static constexpr uint32_t REALTIME_PROFILER_RECORD_SLOTS = 16;  // must be a pow
 // Set in the BRISC's record_wr_idx together with the final count, so terminate cannot overtake it.
 static constexpr uint32_t REALTIME_PROFILER_RECORD_WR_IDX_TERMINATE = 0x80000000u;
 static constexpr uint32_t REALTIME_PROFILER_RECORD_WR_IDX_MASK = 0x7FFFFFFFu;
+// Set by the host in dispatch_s's realtime_profiler_remote_wr_idx_addr, whose lowest bits are 0 otherwise: the
+// dispatchers never wait for a reader. With a full ring dispatch_s drops the record and counts it in
+// record_full_wait_count, and with a full program_id_fifo dispatch_d drops the ID. A record then has the ID of
+// dispatch_s's command in kernel_start.header, and the count of dropped ones in kernel_end.header.
+static constexpr uint32_t REALTIME_PROFILER_NEVER_WAIT = 1;
 
 struct realtime_profiler_timestamp_t {
     uint32_t time_hi;

@@ -67,6 +67,12 @@ and no write can overwrite another side's signal. At `CQ_DISPATCH_CMD_TERMINATE`
 dispatch_s publishes the final count with `REALTIME_PROFILER_RECORD_WR_IDX_TERMINATE`
 set in the same word, so the reader drains every record before it exits.
 
+With `REALTIME_PROFILER_NEVER_WAIT` set in the address that dispatch_s pushes its
+index to, neither dispatcher waits: dispatch_s drops the record and counts it in
+`record_full_wait_count`, dispatch_d drops the program ID. `cq_program_times.cpp`
+uses this to keep the last records in L1 while no host reads along
+(`hold_card --program-times`).
+
 This replaced an A/B ping-pong handoff that had no acknowledgement and dropped
 records whenever the reader fell behind dispatch_s (issue #57632).
 

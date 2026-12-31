@@ -1422,6 +1422,11 @@ re_run_command:
                 program_host_id != REALTIME_PROFILER_UNPROFILED_PROGRAM_HOST_ID) {
                 while (!program_id_fifo_append(rt_profiler_msg, program_host_id)) {
                     invalidate_l1_cache();
+                    if (realtime_profiler_never_wait(rt_profiler_msg->realtime_profiler_remote_wr_idx_addr)) {
+                        // one more look, at what dispatch_s has taken meanwhile
+                        program_id_fifo_append(rt_profiler_msg, program_host_id);
+                        break;
+                    }
                 }
             }
             uint32_t offset_count = cmd->set_write_offset.offset_count;

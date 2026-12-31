@@ -354,6 +354,7 @@ set(JITAPI_FILES
     impl/dispatch/kernels/realtime_profiler.hpp
     impl/dispatch/kernels/cq_realtime_profiler_dispatch_subordinate.hpp
     impl/dispatch/kernels/realtime_profiler_ring_buffer.hpp
+    impl/dispatch/kernels/program_times_ring.hpp
     soc_descriptors/blackhole_140_arch.yaml
     soc_descriptors/wormhole_b0_80_arch.yaml
     tools/profiler/cpp_device_analyses.json
@@ -373,6 +374,7 @@ set(JITAPI_FILES
     impl/dispatch/kernels/cq_prefetch.cpp
     impl/dispatch/kernels/cq_realtime_profiler.cpp
     impl/dispatch/kernels/cq_realtime_profiler_push.cpp
+    impl/dispatch/kernels/cq_program_times.cpp
     impl/dispatch/kernels/device_print_dispatch.h
     impl/buffers/kernels/tensor_prefetcher.cpp
     impl/buffers/kernels/tensor_prefetcher_fifo_device.h
