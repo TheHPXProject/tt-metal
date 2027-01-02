@@ -21,12 +21,17 @@ target_include_directories(
         ${PROJECT_SOURCE_DIR}/tt_metal/impl
 )
 
-# its answers, without a device
+# A replay library of another version shows at the start then, and not once the card is open and a model at work
+target_link_options(hold_card PRIVATE "LINKER:-z,now")
+
+# its answers and the list of the weights, without a device
 add_executable(holder_questions_check holder_questions_check.cpp)
+add_executable(weights_list_check weights_list_check.cpp)
 
 set_target_properties(
     hold_card
     holder_questions_check
+    weights_list_check
     PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY
             ${PROJECT_BINARY_DIR}/tools

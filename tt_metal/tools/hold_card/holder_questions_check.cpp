@@ -5,11 +5,12 @@
 // Tests holder_questions.hpp without a chip: single conversations, then every sequence of questions up to a length,
 // against the rule that the device isn't touched while a model may use its queue.
 //
-//   g++ -std=c++20 -Wall -Wextra -Werror holder_questions_check.cpp -o holder_questions_check
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror holder_questions_check.cpp -o holder_questions_check
 
 #include "holder_questions.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -37,7 +38,8 @@ struct TestDevice final : HeldDevice {
     int session = 1, touched = 0;
     bool open = true, used = false, readable = true;
     bool taken_back = false, closed_wrongly = false;
-    std::string path;
+    std::string path, weights;
+    int lists = 0;  // of weights that were written
 
     bool fresh() override {
         if (!readable) {
@@ -62,6 +64,14 @@ struct TestDevice final : HeldDevice {
         used = false;
         taken_back = false;
         return {"s" + std::to_string(++session), "/tmp/a b/2.bin"};
+    }
+    // Doesn't use the queue: not one of the operations
+    void write_weights(const std::string& list) override {
+        if (fail == Fail::check) {
+            throw std::runtime_error("two in the\nsame place");
+        }
+        weights = list;
+        ++lists;
     }
     void close() override {
         closed_wrongly = closed_wrongly || !taken_back;
@@ -161,6 +171,26 @@ void conversations() {
         HPX_EXPECT(holder.answer("5 hand-over"), "5 no the queue wasn't taken back");
     }
     {
+        // weights: only for the model that has the lease, and a list that is refused changes nothing
+        TestDevice device;
+        Holder holder(device, {"s1", "/tmp/a b/1.bin"});
+        HPX_EXPECT(holder.answer("1 weights 1 /tmp/a b/w"), "1 no this lease isn't out");
+        HPX_EXPECT(holder.answer("2 promise s1"), "2 yes 1 fresh /tmp/a b/1.bin");
+        HPX_EXPECT(holder.answer("3 weights 1"), "3 no the list of the weights is missing");
+        HPX_EXPECT(holder.answer("4 weights 2 /tmp/a b/w"), "4 no this lease isn't out");
+        HPX_EXPECT(holder.answer("5 weights 1 /tmp/a b/w"), "5 ok");
+        HPX_EXPECT(device.weights, "/tmp/a b/w");
+        HPX_EXPECT(holder.answer("6 weights 1 /tmp/a b/w2"), "6 ok");  // in parts
+        device.fail = TestDevice::Fail::check;
+        HPX_EXPECT(holder.answer("7 weights 1 /tmp/a b/w3"), "7 no two in the same place");
+        device.fail = TestDevice::Fail::no;
+        HPX_EXPECT(device.weights, "/tmp/a b/w2");
+        HPX_EXPECT(holder.answer("8 ended 1"), "8 ok");  // the lease was still out
+        HPX_EXPECT(holder.answer("9 weights 1 /tmp/a b/w"), "9 no this lease isn't out");  // late
+        HPX_EXPECT(holder.answer("10 close"), "10 ok");
+        HPX_EXPECT(holder.answer("11 weights 1 /tmp/a b/w"), "11 no this lease isn't out");
+    }
+    {
         TestDevice device;
         Holder holder(device, {"s1", "/tmp/a b/1.bin"});
         const std::string no_number = "0 no a question starts with its number, from 1";
@@ -186,7 +216,16 @@ void conversations() {
 // What a model may be doing is followed here on its own, from the answers alone
 void all_sequences(int length) {
     const std::vector<std::string> questions = {
-        "promise s1", "promise s2", "returned 1 x", "returned 2 x", "ended 1", "ended 2", "hand-over", "close"};
+        "promise s1",
+        "promise s2",
+        "returned 1 x",
+        "returned 2 x",
+        "ended 1",
+        "ended 2",
+        "weights 1 x",
+        "weights 2 x",
+        "hand-over",
+        "close"};
     struct Case {
         TestDevice::Fail fail;
         int from;
@@ -213,7 +252,7 @@ void all_sequences(int length) {
             size_t rest = s;
             for (int i = 0; i < length; ++i, rest /= questions.size()) {
                 const std::string& question = questions[rest % questions.size()];
-                const int touched = device.touched;
+                const int touched = device.touched, lists = device.lists;
                 const bool used = device.used, broken = device.broken;
                 const std::string answer = holder.answer("1 " + question);
                 const bool yes = answer.rfind("1 no ", 0) != 0;
@@ -224,6 +263,9 @@ void all_sequences(int length) {
                     good = good && (ends_lease || (queue_is_ours && lease.empty() && asks_for_it) ||
                                     (question == "close" && lease.empty() && !used));
                 }
+                // weights go to the device only for the lease that is out, and never to a broken device
+                const bool for_lease = !lease.empty() && question == "weights " + lease + " x";
+                good = good && (device.lists == lists || (for_lease && !broken && device.lists == lists + 1));
                 if (question.rfind("promise", 0) == 0 && yes) {
                     good = good && lease.empty() && !queue_is_ours && device.open &&
                            (answer.find(used ? " take-over " : " fresh ") != std::string::npos);
@@ -234,6 +276,8 @@ void all_sequences(int length) {
                     queue_is_ours = yes;
                 } else if (question == "ended " + lease && yes) {
                     lease.clear();
+                } else if (for_lease) {
+                    good = good && yes == (device.lists != lists) && device.touched == touched;
                 } else if (question == "hand-over" || question == "close") {
                     good = good && (!yes || queue_is_ours || (question == "close" && lease.empty() && !used));
                     queue_is_ours = queue_is_ours && device.touched == touched;
@@ -253,9 +297,10 @@ void all_sequences(int length) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     conversations();
-    all_sequences(6);
+    // another length for a build with sanitizers, which takes ten times as long
+    all_sequences(argc > 1 ? std::atoi(argv[1]) : 6);
     std::printf("%d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

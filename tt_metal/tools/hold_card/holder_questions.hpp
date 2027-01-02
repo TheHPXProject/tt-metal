@@ -8,11 +8,18 @@
 //   N promise SESSION       N yes LEASE fresh|take-over PATH   a replayer may use the queue now, PATH is the handover
 //   N returned LEASE PATH   N ok                               it gave the queue back with the file PATH, and has ended
 //   N ended LEASE           N ok                               it has ended without that
+//   N weights LEASE PATH    N ok                               the weights of the list (weights_list.hpp) are there
 //   N hand-over             N ready SESSION                    the queue is handed over again, as a new session
 //   N close                 N ok                               the device is closed, and hold_card ends
 //
 // Everything else, and whatever isn't allowed, is answered with "N no REASON". After "returned" with a wrong file the
 // lease has ended, and the queue counts as not given back; with a new lease, the right file can still be returned.
+// "weights" is for the model that has the lease. Only as long as nothing was queued since the handover, also not by an
+// earlier model. The model opens the queue before the question or after the answer, and must not queue anything before
+// the answer: who doesn't want to wait any longer has to end the model. After a "no" a beginning of the list may be on
+// the device, and nothing else was touched. The next question is answered only when the writing is over, so nothing is
+// written after the "ok" to "ended", unless the "no" says that the weights haven't arrived.
+//
 // After the "ok" to "close", wait for the process to end before starting another one.
 //
 // Without tt-metal, so that it can be tested without a device: what the answers do to it is behind HeldDevice.
@@ -55,6 +62,8 @@ public:
     // Throws NotGivenBack if the check fails. After any other exception nobody knows whose the queue is.
     virtual void take_back(const std::string& path) = 0;
     virtual HandedOver hand_over() = 0;
+    // Writes the weights of a list, beside the queue and without using it. If it throws, the queue is as it was
+    virtual void write_weights(const std::string& path) = 0;
     virtual void close() = 0;
 };
 
@@ -111,6 +120,14 @@ private:
             check_lease(rest);
             // Without the queue: the device stays as it is, for a model that takes over
             state_ = State::handed_over;
+            return "ok";
+        }
+        if (what == "weights") {
+            check_lease(next_word(rest));
+            if (rest.empty()) {
+                throw std::runtime_error("the list of the weights is missing");
+            }
+            device_.write_weights(std::string(rest));
             return "ok";
         }
         if (what == "hand-over" && rest.empty()) {

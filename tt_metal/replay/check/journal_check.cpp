@@ -389,14 +389,51 @@ void given_back_to_the_host() {
     const uint32_t write_ptr_address = kDramBase + handover.cq.issue_q_wr_addr;
     run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr);
     expect(replay::is_unused(run.device, handover), "a queue nobody has used is unused");
+    expect(replay::nothing_queued(run.device, handover), "nothing was queued by nobody");
     expect(
         throws([&] { replay::check_given_back(run.device, handover, handover); }), "an unused queue wasn't given back");
     run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr + 4);
     expect(throws([&] { replay::is_unused(run.device, handover); }), "moved, but without a journal");
+    expect(throws([&] { replay::nothing_queued(run.device, handover); }), "moved, without a journal");
     run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr);
 
+    {
+        const replay::JournalRecord start{.state = handover.cq_state, .workers = handover.workers};
+        replay::CommandQueue queue(run.device, handover.cq, start, owner);
+        expect(!replay::is_unused(run.device, handover), "an opened queue isn't unused");
+        expect(replay::nothing_queued(run.device, handover), "nothing was queued by opening it");
+        // each word of the two places, damaged
+        for (uint32_t i = 0; i < 2 * replay::Journal::place_size_B; i += 4) {
+            const uint64_t address = handover.cq.journal_addr + i;
+            const uint32_t word = run.device.at(kDramX, address);
+            run.device.set(kDramX, address, ~word);
+            if (i < 4 * kRecordWords || i >= replay::Journal::place_size_B) {
+                expect(!replay::nothing_queued(run.device, handover), "damaged, in byte " + std::to_string(i));
+            }
+            run.device.set(kDramX, address, word);
+        }
+        // the first command on its way: the queue has moved, and record 1 isn't there yet
+        run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr + 4);
+        expect(throws([&] { replay::nothing_queued(run.device, handover); }), "moved, with record 0");
+        run.device.set(kDramX, write_ptr_address, handover.cq_state.issue_fifo_wr_ptr);
+        replay::WorkerState workers = handover.workers;
+        put_command(queue, 1, workers);
+        expect(!replay::nothing_queued(run.device, handover), "one command was queued");
+    }
+    {
+        // given back without a command
+        Run idle(1, 0);
+        for (uint32_t i = 0; i < replay::Journal::size_B; i += 4) {
+            idle.device.set(kDramX, idle.handover.cq.journal_addr + i, 0);
+        }
+        const replay::JournalRecord start{.state = idle.handover.cq_state, .workers = idle.handover.workers};
+        replay::CommandQueue(idle.device, idle.handover.cq, start, owner).close_journal();
+        expect(!replay::nothing_queued(idle.device, idle.handover), "given back");
+    }
+    run = Run(1, 0);
     run.first_writer();
     expect(!replay::is_unused(run.device, handover), "a queue somebody has used isn't unused");
+    expect(!replay::nothing_queued(run.device, handover), "commands were queued");
     const auto taken = replay::take_over(run.device, handover, owner, 1000);
     replay::Handover back = handover;
     {
