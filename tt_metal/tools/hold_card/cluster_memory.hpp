@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The replayer's DeviceMemory over the cluster of tt-metal in this process. hold_card only reads the queue with it; the
-// simulated device of a test is written through it as well.
+// The replayer's DeviceMemory over the cluster of tt-metal in this process. hold_card only reads the queue with it, and
+// writes weights; the simulated device of a test is written through it as well.
 
 #pragma once
 
@@ -37,6 +37,8 @@ public:
         cluster_.dram_barrier(chip_);
         cluster_.l1_barrier(chip_);
     }
+    // fence() for writes to the DRAM alone. Doesn't touch the worker cores, which may be a replayer's
+    void dram_fence() { cluster_.dram_barrier(chip_); }
     void yield() override { cluster_.advance_device_execution(chip_); }
 
 private:

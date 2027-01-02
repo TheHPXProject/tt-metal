@@ -7,7 +7,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -24,12 +26,16 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 
 #include "tt_metal/distributed/program_times.hpp"
 #include "tt_metal/distributed/replay_handover.hpp"
@@ -39,6 +45,7 @@
 #include "card_guard.hpp"
 #include "cluster_memory.hpp"
 #include "holder_questions.hpp"
+#include "weights_list.hpp"
 
 namespace hold_card {
 
@@ -75,10 +82,8 @@ public:
             throw std::runtime_error("can't write " + part.string());
         }
         fs::rename(part, path);
-        std::ostringstream session;
-        session << std::hex << handover_.cq.session;
-        say("handed over, session " + session.str());
-        return {session.str(), path.string()};
+        say("handed over, session " + session());
+        return {session(), path.string()};
     }
 
     bool fresh() override { return replay::is_unused(memory_, handover_); }
@@ -101,6 +106,54 @@ public:
         say("taken back");
     }
 
+    void write_weights(const std::string& path) override {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        // A program that was queued, also by a model that has died since, may still run, and nobody here knows where it
+        // is. Nor is it needed: after that, the weights are on the device already
+        const auto check_nothing_queued = [&] {
+            if (!replay::nothing_queued(memory_, handover_)) {
+                throw std::runtime_error("the queue has been used");
+            }
+        };
+        check_nothing_queued();
+        const WeightsList list(path, weights_space());
+        const auto& banks = handover_.device.dram_banks;  // channels 0 to 3, each once (check_banks)
+        uint64_t written = 0;
+        std::vector<LastWrite> last(banks.size());
+        const auto report = [&] {
+            const std::chrono::duration<double> time = Clock::now() - start;
+            return std::to_string(written) + " of " + std::to_string(list.size()) + " bytes of weights in " +
+                   std::to_string(time.count()) + " s";
+        };
+        try {
+            list.write(
+                [&](uint32_t bank, uint64_t address, const std::byte* data, size_t size_B) {
+                    std::memcpy(last[bank].words.data(), data + size_B - last_B, last_B);
+                    last[bank].address = address + size_B - last_B;
+                    memory_.write(banks[bank].noc_x, banks[bank].noc_y, address, data, size_B);
+                    written += size_B;
+                },
+                [&] {
+                    // Reading the file can take any time, and the parent may have given up since
+                    if (Clock::now() - start > longest_write) {
+                        throw std::runtime_error("too slow, wrote only " + report());
+                    }
+                    check_nothing_queued();
+                });
+        } catch (const std::exception& e) {
+            const std::string why = e.what();
+            try {
+                wait_for_writes(last);
+            } catch (const std::exception& e2) {
+                throw std::runtime_error(why + "; and " + e2.what());
+            }
+            throw;
+        }
+        wait_for_writes(last);
+        say("wrote " + report());
+    }
+
     void close() override {
         if (program_times_.address != 0) {
             // The queue is the runtime's again, so nothing runs. Without them the device is closed all the same
@@ -115,6 +168,69 @@ public:
     }
 
 private:
+    // The parent doesn't wait much longer for an answer
+    static constexpr std::chrono::seconds longest_write{30};
+
+    // The end of what was written last into a bank. Every page is at least as long, a multiple of the DRAM's alignment
+    static constexpr size_t last_B = 64;
+    struct LastWrite {
+        uint64_t address = 0;
+        std::array<uint32_t, last_B / sizeof(uint32_t)> words{};
+    };
+
+    std::string session() const {
+        std::ostringstream text;
+        text << std::hex << handover_.cq.session;
+        return text.str();
+    }
+
+    // Where weights may be
+    WeightsSpace weights_space() {
+        const auto& banks = handover_.device.dram_banks;
+        WeightsSpace space;
+        space.session = session();
+        space.banks = static_cast<uint32_t>(banks.size());
+        // Not up to the end of the channel: there is the trace region, with recorded programs
+        const auto& allocator = *device_.allocator();
+        space.buffers.first = allocator.get_base_allocator_addr(tt::tt_metal::HalMemType::DRAM);
+        space.buffers.second = space.buffers.first + allocator.get_bank_size(tt::tt_metal::BufferType::DRAM);
+        const auto queue_bank = std::find_if(banks.begin(), banks.end(), [&](const auto& bank) {
+            return bank.noc_x == handover_.cq.dram_noc_x && bank.noc_y == handover_.cq.dram_noc_y;
+        });
+        if (queue_bank == banks.end()) {
+            throw std::runtime_error("the command queue is in no bank of the handover");
+        }
+        space.queue_bank = static_cast<uint32_t>(queue_bank - banks.begin());
+        space.queue = replay::queue_region(handover_.cq);
+        space.alignment = handover_.device.dram_alignment;
+        // Blackhole has neither; the addresses here and last_B rely on it
+        if (std::any_of(banks.begin(), banks.end(), [](const auto& bank) { return bank.offset != 0; }) ||
+            space.alignment % last_B != 0) {
+            throw std::runtime_error("a DRAM with offsets of its banks, or with another alignment");
+        }
+        return space;
+    }
+
+    // Waits until what was written is there, also if the writing failed: the next answer may be to another model
+    void wait_for_writes(const std::vector<LastWrite>& last) {
+        memory_.dram_fence();
+        // The barrier uses another port of each channel, so the end is read back through the one it was written by
+        const auto& banks = handover_.device.dram_banks;
+        const auto start = std::chrono::steady_clock::now();
+        for (size_t bank = 0; bank < last.size(); ++bank) {
+            std::array<uint32_t, last_B / sizeof(uint32_t)> found{};
+            while (last[bank].address != 0) {
+                memory_.read(banks[bank].noc_x, banks[bank].noc_y, last[bank].address, found.data(), last_B);
+                if (found == last[bank].words) {
+                    break;
+                }
+                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(1)) {
+                    throw std::runtime_error("the weights haven't arrived in bank " + std::to_string(bank));
+                }
+            }
+        }
+    }
+
     // hand_over() has waited for the dispatcher, and nobody knows of the queue yet. A card without the times is as good
     // for the replayers
     void start_program_times() {

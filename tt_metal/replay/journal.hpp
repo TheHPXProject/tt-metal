@@ -95,11 +95,15 @@ struct TakenOver {
 // the device until it is reached. Only then has everything run that the earlier program queued.
 TakenOver take_over(DeviceMemory& memory, const Handover& handover, const QueueOwner& owner, uint32_t time_limit_ms);
 
-// For the host, before it takes a queue back or closes the device. Both only read, and nobody may be using the queue.
+// For the host, before it takes a queue back or closes the device. They only read, and nobody may be using the queue.
 //
 // Whether nobody has used the queue since it was handed over: the journal is still clear, which its first user writes
 // before the first command. Throws if it is clear but the queue has moved.
 bool is_unused(DeviceMemory& memory, const Handover& handover);
+// Whether no command was queued since the handover, by any program: unused, or only opened, which notes record 0. Then
+// nothing runs on the device. Other than the rest here it may be asked while a program has the queue, but the answer
+// holds only as long as that program queues nothing. Throws if the queue has moved without a record of it.
+bool nothing_queued(DeviceMemory& memory, const Handover& handover);
 // Throws unless `back`, which came back for the handover `handed_over`, says what the replayer noted on the device when
 // it gave the queue back. The file can be damaged or mixed up on its way, and going on from a wrong place can hang the
 // device. A replayer without a journal is refused.

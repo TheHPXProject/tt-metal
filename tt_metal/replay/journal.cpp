@@ -292,6 +292,25 @@ bool is_unused(DeviceMemory& memory, const Handover& handover) {
     return true;
 }
 
+bool nothing_queued(DeviceMemory& memory, const Handover& handover) {
+    if (is_unused(memory, handover)) {
+        return true;
+    }
+    // Record 1 is written before the device learns of the first command, into the other place, clear until then
+    const auto& cq = handover.cq;
+    std::array<uint32_t, Journal::place_size_B / sizeof(uint32_t)> other{};
+    memory.read(cq.dram_noc_x, cq.dram_noc_y, cq.journal_addr + Journal::place_size_B, other.data(), sizeof(other));
+    if (std::any_of(other.begin(), other.end(), [](uint32_t word) { return word != 0; })) {
+        return false;
+    }
+    const auto record = Journal(memory, cq, QueueOwner{}).read_of_any_owner(0);
+    if (!record || record->number != 0 || record->given_back) {
+        return false;
+    }
+    check_queue(memory, handover);  // the first command moves the queue before its record is written
+    return true;
+}
+
 void check_given_back(DeviceMemory& memory, const Handover& handed_over, const Handover& back) {
     const auto& cq = handed_over.cq;
     TT_FATAL(same_device(handed_over, back), "What came back is of another device, queue or session");
